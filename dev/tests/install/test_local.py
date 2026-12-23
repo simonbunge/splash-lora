@@ -211,8 +211,10 @@ class LocalModelTest(unittest.TestCase):
         # which stays as it was prepared before adapters were.
         self.assertNotEqual(prepared, without)
         self.assertFalse((without / "lora").exists())
-        self.assertEqual((prepared / "base-model.json").read_bytes(),
-                         (without / "model.json").read_bytes())
+        self.assertEqual(
+            (prepared / "base-model.json").read_bytes(),
+            (without / "model.json").read_bytes(),
+        )
         # A stock installation has only model.json; its files still verify.
         (prepared / "base-model.json").unlink()
         self.assertEqual(assembly.verify(prepared, full=True), record)
@@ -239,14 +241,25 @@ class LocalModelTest(unittest.TestCase):
     def test_lora_preserves_shards_and_admission_sidecars(self):
         adapter = self.root / "sharded"
         adapter.mkdir()
-        names = ("adapter_config.json", "a.safetensors", "b.safetensors",
-                 "tokenizer.json", "splash_base_binding.json", "config.json", "custom.py")
+        names = (
+            "adapter_config.json",
+            "a.safetensors",
+            "b.safetensors",
+            "tokenizer.json",
+            "splash_base_binding.json",
+            "config.json",
+            "custom.py",
+        )
         for name in names:
             (adapter / name).write_text(name)
         index = adapter / assembly.LORA_INDEX
-        index.write_text(json.dumps({"weight_map": {"a": "a.safetensors", "b": "b.safetensors"}}))
+        index.write_text(
+            json.dumps({"weight_map": {"a": "a.safetensors", "b": "b.safetensors"}})
+        )
         selected = local._lora_files(adapter)
-        self.assertEqual(set(selected), {"lora/" + name for name in (*names, assembly.LORA_INDEX)})
+        self.assertEqual(
+            set(selected), {"lora/" + name for name in (*names, assembly.LORA_INDEX)}
+        )
         index.write_text(json.dumps({"weight_map": {"a": "../a.safetensors"}}))
         with self.assertRaisesRegex(local.ModelError, "invalid"):
             local._lora_files(adapter)

@@ -124,17 +124,25 @@ class ComponentTest(unittest.TestCase):
         result = components.fetch("lora", REPO + ":peft", self.models)
         self.assertEqual(
             {p.name for p in result.iterdir()},
-            {"adapter_config.json", assembly.LORA_INDEX, *shards.values(),
-             "tokenizer.json", "splash_base_binding.json", "configuration.py"},
+            {
+                "adapter_config.json",
+                assembly.LORA_INDEX,
+                *shards.values(),
+                "tokenizer.json",
+                "splash_base_binding.json",
+                "configuration.py",
+            },
         )
         with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
-            self.assertEqual(components.fetch("lora", REPO + ":peft", self.models), result)
+            self.assertEqual(
+                components.fetch("lora", REPO + ":peft", self.models), result
+            )
 
     def test_adapter_index_rejects_missing_shard(self):
         adapter(self.repo)
-        (self.repo / assembly.LORA_INDEX).write_text(json.dumps(
-            {"weight_map": {A: "missing.safetensors"}}
-        ))
+        (self.repo / assembly.LORA_INDEX).write_text(
+            json.dumps({"weight_map": {A: "missing.safetensors"}})
+        )
         with self.assertRaisesRegex(models.ModelError, "does not match"):
             components.fetch("lora", REPO, self.models)
 

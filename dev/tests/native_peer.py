@@ -284,7 +284,16 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
             thinking_tokens, thinking_end, thinking_also_ends, thinking_start
         ),
         head_tokens,
-        payload[offset + 4 * (score_count + thinking_end_count + thinking_start_count + (span_count if has_span_frames else 0)):][:adapter_count].decode("utf-8"),
+        payload[
+            offset
+            + 4
+            * (
+                score_count
+                + thinking_end_count
+                + thinking_start_count
+                + (span_count if has_span_frames else 0)
+            ) :
+        ][:adapter_count].decode("utf-8"),
         adapter_lease,
     )
 
@@ -322,10 +331,20 @@ def decode_client_frame(
         case wire.FrameType.GPU_SHARE:
             return wire.GpuShareFrame(*_GPU_SHARE.unpack(payload))
         case wire.FrameType.ADAPTER_COMMAND:
-            correlation, operation, name_len, path_len, lease, expiry, deadline = struct.unpack_from("<QBIIQQQ", payload)
-            name = payload[41:41 + name_len].decode("utf-8")
-            path = payload[41 + name_len:41 + name_len + path_len].decode("utf-8")
-            return wire.AdapterCommandFrame(correlation, wire.AdapterCommandKind(operation), name, path, lease, expiry, deadline)
+            correlation, operation, name_len, path_len, lease, expiry, deadline = (
+                struct.unpack_from("<QBIIQQQ", payload)
+            )
+            name = payload[41 : 41 + name_len].decode("utf-8")
+            path = payload[41 + name_len : 41 + name_len + path_len].decode("utf-8")
+            return wire.AdapterCommandFrame(
+                correlation,
+                wire.AdapterCommandKind(operation),
+                name,
+                path,
+                lease,
+                expiry,
+                deadline,
+            )
         case wire.FrameType.IMAGE_PIXELS:
             request_id, span = _IMAGE_PIXELS.unpack_from(payload)
             return wire.ImagePixelsFrame(

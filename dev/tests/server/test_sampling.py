@@ -42,22 +42,35 @@ class SamplingTests(HarnessTestCase):
         for api, (path, body) in GENERATION_APIS.items():
             with self.subTest(api=api):
                 commands = []
+
                 def command(operation, name="", **kwargs):
                     commands.append((operation, name, kwargs["lease"]))
                     return {}
 
-                with mock.patch.object(harness.backend, "adapter_command", side_effect=command), \
-                     mock.patch.object(app, "for_adapter_tokens", wraps=app.for_adapter_tokens) as view:
+                with (
+                    mock.patch.object(
+                        harness.backend, "adapter_command", side_effect=command
+                    ),
+                    mock.patch.object(
+                        app, "for_adapter_tokens", wraps=app.for_adapter_tokens
+                    ) as view,
+                ):
                     status, _, payload = harness.request(
                         "POST", path, body(lora_adapter="example")
                     )
                 self.assertEqual(status, 200, payload)
-                self.assertEqual([item[0] for item in commands],
-                                 [native_wire.AdapterCommandKind.PIN,
-                                  native_wire.AdapterCommandKind.RELEASE])
+                self.assertEqual(
+                    [item[0] for item in commands],
+                    [
+                        native_wire.AdapterCommandKind.PIN,
+                        native_wire.AdapterCommandKind.RELEASE,
+                    ],
+                )
                 self.assertEqual(commands[0][1], "example")
                 self.assertEqual(commands[0][2], commands[1][2])
-                self.assertEqual(runtime.requests[-1].frame.adapter_lease, commands[0][2])
+                self.assertEqual(
+                    runtime.requests[-1].frame.adapter_lease, commands[0][2]
+                )
                 self.assertEqual(runtime.requests[-1].frame.adapter, "")
                 view.assert_called_once_with({})
 
@@ -72,9 +85,13 @@ class SamplingTests(HarnessTestCase):
             )
             self.assertEqual(status, 200, payload)
         commands = runtime.adapter_commands
-        self.assertEqual([item[0] for item in commands],
-                         [native_wire.AdapterCommandKind.PIN,
-                          native_wire.AdapterCommandKind.RELEASE])
+        self.assertEqual(
+            [item[0] for item in commands],
+            [
+                native_wire.AdapterCommandKind.PIN,
+                native_wire.AdapterCommandKind.RELEASE,
+            ],
+        )
         self.assertEqual(commands[0][1], "")
         self.assertEqual(runtime.requests[0].frame.adapter_lease, commands[0][2])
         self.assertEqual(runtime.requests[1].frame.adapter_lease, 0)
@@ -84,6 +101,7 @@ class SamplingTests(HarnessTestCase):
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         commands = []
+
         def command(operation, name="", **kwargs):
             commands.append((operation, name, kwargs["lease"]))
             return {}
@@ -95,16 +113,24 @@ class SamplingTests(HarnessTestCase):
             self.assertEqual(status, 200, payload)
             response_id = json.loads(payload)["id"]
             status, _, payload = harness.request(
-                "POST", "/v1/responses",
+                "POST",
+                "/v1/responses",
                 responses_body(previous_response_id=response_id, lora_adapter="second"),
             )
             self.assertEqual(status, 200, payload)
 
-        self.assertEqual([name for op, name, _ in commands
-                          if op == native_wire.AdapterCommandKind.PIN],
-                         ["first", "second"])
-        self.assertEqual([request.frame.adapter_lease for request in runtime.requests],
-                         [commands[0][2], commands[2][2]])
+        self.assertEqual(
+            [
+                name
+                for op, name, _ in commands
+                if op == native_wire.AdapterCommandKind.PIN
+            ],
+            ["first", "second"],
+        )
+        self.assertEqual(
+            [request.frame.adapter_lease for request in runtime.requests],
+            [commands[0][2], commands[2][2]],
+        )
         self.assertEqual(commands[0][2], commands[1][2])
         self.assertEqual(commands[2][2], commands[3][2])
 
@@ -124,9 +150,13 @@ class SamplingTests(HarnessTestCase):
 
     def test_pin_cleanup_distinguishes_refusal_from_timeout(self):
         harness = self.harness()
-        for pin_result, expected in (({"error": "adapter lease already exists"}, 400), ({}, 400),
-                                     (TimeoutError("PIN timed out"), 408)):
+        for pin_result, expected in (
+            ({"error": "adapter lease already exists"}, 400),
+            ({}, 400),
+            (TimeoutError("PIN timed out"), 408),
+        ):
             commands = []
+
             def command(operation, name="", **kwargs):
                 commands.append((operation, kwargs["lease"]))
                 if operation == native_wire.AdapterCommandKind.PIN:
@@ -135,18 +165,27 @@ class SamplingTests(HarnessTestCase):
                     return pin_result
                 return {}
 
-            with mock.patch.object(harness.backend, "adapter_command", side_effect=command):
+            with mock.patch.object(
+                harness.backend, "adapter_command", side_effect=command
+            ):
                 status, _, _ = harness.request(
-                    "POST", "/v1/chat/completions",
+                    "POST",
+                    "/v1/chat/completions",
                     chat_body(lora_adapter="example", temperature=3),
                 )
             self.assertEqual(status, expected)
             if isinstance(pin_result, dict) and "error" in pin_result:
-                self.assertEqual([op for op, _ in commands], [native_wire.AdapterCommandKind.PIN])
+                self.assertEqual(
+                    [op for op, _ in commands], [native_wire.AdapterCommandKind.PIN]
+                )
                 continue
-            self.assertEqual([op for op, _ in commands],
-                             [native_wire.AdapterCommandKind.PIN,
-                              native_wire.AdapterCommandKind.RELEASE])
+            self.assertEqual(
+                [op for op, _ in commands],
+                [
+                    native_wire.AdapterCommandKind.PIN,
+                    native_wire.AdapterCommandKind.RELEASE,
+                ],
+            )
             self.assertEqual(commands[0][1], commands[1][1])
             self.assertNotEqual(commands[0][1], 0)
 

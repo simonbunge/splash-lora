@@ -925,8 +925,15 @@ class MultiplexedRuntime:
             None,
             False,
             lambda correlation_id: wire.AdapterCommandFrame(
-                correlation_id, operation, name, path, lease, expiry_unix_micros,
-                0 if operation == wire.AdapterCommandKind.LIST else _wire_deadline(deadline)[0],
+                correlation_id,
+                operation,
+                name,
+                path,
+                lease,
+                expiry_unix_micros,
+                0
+                if operation == wire.AdapterCommandKind.LIST
+                else _wire_deadline(deadline)[0],
             ),
             capture_status=False,
             deadline=deadline,

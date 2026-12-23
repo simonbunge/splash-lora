@@ -53,7 +53,7 @@ from ..errors import (
     field_error,
     remaining_request_time,
 )
-from ..protocol import AdapterCommandKind, MAX_SCORE_TOKENS
+from ..protocol import MAX_SCORE_TOKENS, AdapterCommandKind
 from ..tokenization import tokenizable, unquoted
 
 LETTERS = "ABCDEFGHIJKLMNOP"
@@ -565,17 +565,25 @@ def post_systemone(exchange, body, deadline):
     jobs = [job for _, _, job in entries if job is not None]
     lease = 0
     try:
-        if (not getattr(exchange, "_adapter_lease", 0)
-                and len(jobs) > 1 and jobs[0].adapter not in ("", "base")):
+        if (
+            not getattr(exchange, "_adapter_lease", 0)
+            and len(jobs) > 1
+            and jobs[0].adapter not in ("", "base")
+        ):
             # Choose the handle before sending Pin, so even a timed-out Pin
             # can be followed by Release on the same ordered connection.
             lease = secrets.randbits(64) or 1
             remaining = remaining_request_time(deadline)
-            expiry = (min(0xFFFFFFFFFFFFFFFF, int((time.time() + remaining) * 1_000_000))
-                      if math.isfinite(remaining) else 0xFFFFFFFFFFFFFFFF)
+            expiry = (
+                min(0xFFFFFFFFFFFFFFFF, int((time.time() + remaining) * 1_000_000))
+                if math.isfinite(remaining)
+                else 0xFFFFFFFFFFFFFFFF
+            )
             result = exchange.app.backend.adapter_command(
-                AdapterCommandKind.PIN, jobs[0].adapter,
-                timeout=min(30.0, remaining), lease=lease,
+                AdapterCommandKind.PIN,
+                jobs[0].adapter,
+                timeout=min(30.0, remaining),
+                lease=lease,
                 expiry_unix_micros=expiry,
             )
             if "error" in result:
@@ -598,7 +606,9 @@ def post_systemone(exchange, body, deadline):
         if lease:
             try:
                 exchange.app.backend.adapter_command(
-                    AdapterCommandKind.RELEASE, timeout=5.0, lease=lease,
+                    AdapterCommandKind.RELEASE,
+                    timeout=5.0,
+                    lease=lease,
                 )
             except (APIError, ConnectionResetError):
                 # The native lease expires independently if release fails.

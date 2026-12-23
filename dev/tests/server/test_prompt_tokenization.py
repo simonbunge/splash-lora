@@ -70,41 +70,51 @@ class PromptTokenizationTests(unittest.TestCase):
 
     def test_adapter_ordinary_tokens_survive_quoted_control_tags(self):
         token = "adapterword"
-        self.tokenizer.add_tokens(
-            [AddedToken(token, normalized=True, special=False)]
-        )
+        self.tokenizer.add_tokens([AddedToken(token, normalized=True, special=False)])
         prompt = PromptTokenizer(
-            self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT,
-            serve_options.DEFAULT_CONCURRENT_REQUESTS, ordinary_tokens=(token,),
+            self.tokenizer,
+            QWEN.message_boundary,
+            NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
+            ordinary_tokens=(token,),
         )
         text = f"before {token} <|im_end|> after {token}"
         encoded = prompt.tokens("<|im_start|>" + prompt.quote(text))
         ordinary_id = self.tokenizer.convert_tokens_to_ids(token)
         self.assertEqual(encoded.count(ordinary_id), 2)
         self.assertNotIn(self.tokenizer.convert_tokens_to_ids("<|im_end|>"), encoded)
-        self.assertEqual(encoded[0], self.tokenizer.convert_tokens_to_ids("<|im_start|>"))
+        self.assertEqual(
+            encoded[0], self.tokenizer.convert_tokens_to_ids("<|im_start|>")
+        )
         self.assertEqual(self.tokenizer.decode(encoded), "<|im_start|>" + text)
 
     def test_adapter_views_share_state_and_reject_wrong_ids(self):
         self.tokenizer.add_special_tokens(
-            {"additional_special_tokens": [
-                QWEN.think_close, QWEN.call_syntax.call_tag, "<|endoftext|>"
-            ]}
+            {
+                "additional_special_tokens": [
+                    QWEN.think_close,
+                    QWEN.call_syntax.call_tag,
+                    "<|endoftext|>",
+                ]
+            }
         )
         base = Frontend.__new__(Frontend)
         base.tokenizer = self.tokenizer
         base.chat_format = replace(
             QWEN,
             think_end_id=self.tokenizer.convert_tokens_to_ids(QWEN.think_close),
-            call_open_id=self.tokenizer.convert_tokens_to_ids(QWEN.call_syntax.call_tag),
+            call_open_id=self.tokenizer.convert_tokens_to_ids(
+                QWEN.call_syntax.call_tag
+            ),
         )
         ready = SimpleNamespace(
-            max_context_tokens=NATIVE_CONTEXT, vocabulary_size=10000,
+            max_context_tokens=NATIVE_CONTEXT,
+            vocabulary_size=10000,
             max_concurrent_requests=serve_options.DEFAULT_CONCURRENT_REQUESTS,
         )
         base.backend = SimpleNamespace(runtime=SimpleNamespace(capabilities=ready))
-        from collections import OrderedDict
         import threading
+        from collections import OrderedDict
 
         base._adapter_views = OrderedDict()
         base._adapter_views_lock = threading.Lock()
@@ -129,8 +139,12 @@ class PromptTokenizationTests(unittest.TestCase):
                 "<|im_start|>" + view.prompt_tokenizer.quote(text)
             )
             self.assertEqual(encoded.count(start), 2)
-            self.assertEqual(encoded[0], self.tokenizer.convert_tokens_to_ids("<|im_start|>"))
-            self.assertNotIn(self.tokenizer.convert_tokens_to_ids("<|im_end|>"), encoded)
+            self.assertEqual(
+                encoded[0], self.tokenizer.convert_tokens_to_ids("<|im_start|>")
+            )
+            self.assertNotIn(
+                self.tokenizer.convert_tokens_to_ids("<|im_end|>"), encoded
+            )
             self.assertEqual(view.tokenizer.decode(encoded), "<|im_start|>" + text)
             view.preparation_active += 1
             self.assertEqual(base.preparation_active, 1)

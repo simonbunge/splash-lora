@@ -551,15 +551,18 @@ class FakeRuntime:
             raise engine_runtime.EngineUnhealthy("native process is not ready")
         return self.status_event
 
-    def adapter_command(self, operation, name="", path="", timeout=5.0, *, lease=0,
-                        expiry_unix_micros=0):
+    def adapter_command(
+        self, operation, name="", path="", timeout=5.0, *, lease=0, expiry_unix_micros=0
+    ):
         if not self.ready:
             raise engine_runtime.EngineUnhealthy("native process is not ready")
         if timeout <= 0:
             raise TimeoutError("adapter command timed out")
         self.adapter_commands.append((operation, name, lease, path, expiry_unix_micros))
         reply = self.adapter_replies.pop(0)
-        return wire.StatusJsonEvent(len(self.adapter_commands), json.dumps(reply).encode())
+        return wire.StatusJsonEvent(
+            len(self.adapter_commands), json.dumps(reply).encode()
+        )
 
     def release_weights(self, timeout=5.0):
         self.release_calls += 1

@@ -888,7 +888,10 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
         case FrameType.GPU_SHARE:
             bounds = (_GPU_SHARE.size, _GPU_SHARE.size)
         case FrameType.ADAPTER_COMMAND:
-            bounds = (_ADAPTER_COMMAND.size, _ADAPTER_COMMAND.size + MAX_ADAPTER_NAME_BYTES + MAX_ADAPTER_PATH_BYTES)
+            bounds = (
+                _ADAPTER_COMMAND.size,
+                _ADAPTER_COMMAND.size + MAX_ADAPTER_NAME_BYTES + MAX_ADAPTER_PATH_BYTES,
+            )
         case FrameType.IMAGE_PIXELS:
             # An image of the most patches, the engine checks, of the tower's
             # side, which the frame does not name.
@@ -1193,26 +1196,51 @@ def _utf8(value: object, maximum: int, label: str) -> bytes:
 def _adapter_command_frame(command: AdapterCommandFrame) -> bytearray:
     try:
         correlation = _u64(command.correlation_id, "adapter correlation id")
-        operation = _enum_value(command.operation, AdapterCommandKind, "adapter operation")
+        operation = _enum_value(
+            command.operation, AdapterCommandKind, "adapter operation"
+        )
         name = _utf8(command.name, MAX_ADAPTER_NAME_BYTES, "adapter name")
         path = _utf8(command.path, MAX_ADAPTER_PATH_BYTES, "adapter path")
         lease = _u64(command.lease, "adapter lease")
         expiry = _u64(command.expiry_unix_micros, "adapter lease expiry")
         deadline = _u64(command.deadline_unix_micros, "adapter command deadline")
-        if ((operation == AdapterCommandKind.LIST and deadline)
+        if (
+            (operation == AdapterCommandKind.LIST and deadline)
             or (operation != AdapterCommandKind.LIST and not deadline)
-            or operation == AdapterCommandKind.LIST and (name or path or lease or expiry)
-            or operation == AdapterCommandKind.UNLOAD and (not name or path or lease or expiry)
-            or operation == AdapterCommandKind.REGISTER and (not name or not path or expiry)
-            or operation == AdapterCommandKind.PIN and (path or not lease or not expiry)
-            or operation in (AdapterCommandKind.RELEASE, AdapterCommandKind.COMMIT, AdapterCommandKind.ABORT)
-            and (name or path or not lease or expiry)):
+            or operation == AdapterCommandKind.LIST
+            and (name or path or lease or expiry)
+            or operation == AdapterCommandKind.UNLOAD
+            and (not name or path or lease or expiry)
+            or operation == AdapterCommandKind.REGISTER
+            and (not name or not path or expiry)
+            or operation == AdapterCommandKind.PIN
+            and (path or not lease or not expiry)
+            or operation
+            in (
+                AdapterCommandKind.RELEASE,
+                AdapterCommandKind.COMMIT,
+                AdapterCommandKind.ABORT,
+            )
+            and (name or path or not lease or expiry)
+        ):
             raise ValueError("invalid adapter command strings")
     except ValueError as error:
         _fail_request(IssueCode.INVALID_COUNT, str(error))
-    frame = _frame(FrameType.ADAPTER_COMMAND, _ADAPTER_COMMAND.size + len(name) + len(path))
-    _ADAPTER_COMMAND.pack_into(frame, FRAME_HEADER_BYTES, correlation, int(operation), len(name), len(path), lease, expiry, deadline)
-    frame[FRAME_HEADER_BYTES + _ADAPTER_COMMAND.size:] = name + path
+    frame = _frame(
+        FrameType.ADAPTER_COMMAND, _ADAPTER_COMMAND.size + len(name) + len(path)
+    )
+    _ADAPTER_COMMAND.pack_into(
+        frame,
+        FRAME_HEADER_BYTES,
+        correlation,
+        int(operation),
+        len(name),
+        len(path),
+        lease,
+        expiry,
+        deadline,
+    )
+    frame[FRAME_HEADER_BYTES + _ADAPTER_COMMAND.size :] = name + path
     return frame
 
 

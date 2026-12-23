@@ -55,10 +55,19 @@ GGUF_VISION = "vision/mmproj.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
 LORA_INDEX = "adapter_model.safetensors.index.json"
 LORA_SIDECARS = {
-    "splash_base_binding.json", "tokenizer.json", "tokenizer_config.json",
-    "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt",
-    "tokenizer.model", "chat_template.jinja", "config.json", "generation_config.json",
-    "preprocessor_config.json", "processor_config.json",
+    "splash_base_binding.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab.json",
+    "merges.txt",
+    "tokenizer.model",
+    "chat_template.jinja",
+    "config.json",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
 }
 
 
@@ -69,21 +78,35 @@ def lora_names(names, read_index):
     if LORA_INDEX in names:
         index = models.read_json(read_index(LORA_INDEX))
         mapping = index.get("weight_map")
-        if not isinstance(mapping, dict) or not mapping or any(
-            not isinstance(tensor, str) or not tensor
-            or not isinstance(shard, str) or not shard
-            or "/" in shard or "\\" in shard or shard in {".", ".."}
-            or not shard.endswith(".safetensors")
-            for tensor, shard in mapping.items()
+        if (
+            not isinstance(mapping, dict)
+            or not mapping
+            or any(
+                not isinstance(tensor, str)
+                or not tensor
+                or not isinstance(shard, str)
+                or not shard
+                or "/" in shard
+                or "\\" in shard
+                or shard in {".", ".."}
+                or not shard.endswith(".safetensors")
+                for tensor, shard in mapping.items()
+            )
         ):
             raise models.ModelError(f"invalid {LORA_INDEX} weight_map")
         if set(mapping.values()) != weights:
             raise models.ModelError(f"{LORA_INDEX} does not match the adapter shards")
     if not weights:
-        raise models.ModelError("missing adapter_model.safetensors or adapter weight shards")
-    return weights | (names & (LORA_SIDECARS | {"adapter_config.json", LORA_INDEX})) | {
-        name for name in names if name.endswith(".py")
-    }
+        raise models.ModelError(
+            "missing adapter_model.safetensors or adapter weight shards"
+        )
+    return (
+        weights
+        | (names & (LORA_SIDECARS | {"adapter_config.json", LORA_INDEX}))
+        | {name for name in names if name.endswith(".py")}
+    )
+
+
 TARGET_FORMATS = ("mlx-affine", "gguf")
 VISION_FORMATS = ("none", "safetensors", "gguf")
 RECORD_KEYS = {
@@ -124,10 +147,13 @@ def build(models_root: Path, record, files, current=None) -> Path:
             if verify(kept) == record:
                 return kept
     encoded = models.json_bytes(record)
-    base_record = record | {"files": {
-        name: entry for name, entry in record["files"].items()
-        if not name.startswith("lora/")
-    }}
+    base_record = record | {
+        "files": {
+            name: entry
+            for name, entry in record["files"].items()
+            if not name.startswith("lora/")
+        }
+    }
     base_encoded = models.json_bytes(base_record) if base_record != record else None
 
     def write(stage):
@@ -226,8 +252,11 @@ def verify(assembly: Path, *, full=False):
     record = models.read_json(assembly / "model.json")
     if not _well_formed(record):
         raise models.ModelError("invalid resolved model record")
-    base_files = {name: entry for name, entry in record["files"].items()
-                  if not name.startswith("lora/")}
+    base_files = {
+        name: entry
+        for name, entry in record["files"].items()
+        if not name.startswith("lora/")
+    }
     # Stock assemblies without an explicit binding predate the base record.
     if base_files != record["files"] and (
         (assembly / "base-model.json").exists()

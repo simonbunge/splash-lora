@@ -1510,13 +1510,18 @@ class NativeBackend:
             timeout,
         )
 
-    def adapter_command(self, operation, name="", path="", timeout=5.0, *, lease=0,
-                        expiry_unix_micros=0):
+    def adapter_command(
+        self, operation, name="", path="", timeout=5.0, *, lease=0, expiry_unix_micros=0
+    ):
         try:
             return self._ask_engine(
                 lambda timeout: self.runtime.adapter_command(
-                    operation, name, path, timeout=timeout, lease=lease,
-                    expiry_unix_micros=expiry_unix_micros
+                    operation,
+                    name,
+                    path,
+                    timeout=timeout,
+                    lease=lease,
+                    expiry_unix_micros=expiry_unix_micros,
                 ),
                 timeout,
                 status=False,
