@@ -1298,6 +1298,13 @@ class Harness:
         connection.close()
         return response.status, response.getheader("Content-Type"), payload
 
+    def request_and_wait(self, method, path, body):
+        """For sequential tests that inspect cleanup after the HTTP response."""
+        response = self.request(method, path, body)
+        if not self.server.connections.idle.wait(2):
+            raise AssertionError(f"{method} {path} handler did not finish")
+        return response
+
     def raw_post(self, payload, length):
         connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
         connection.putrequest("POST", "/v1/chat/completions")

@@ -60,10 +60,12 @@ class ChatCountTokensTest(HarnessTestCase):
             )
             if not harness.server.startup_adapter:
                 body["lora_adapter"] = "example"
-            status, _, payload = harness.request("POST", path + "/count_tokens", body)
+            status, _, payload = harness.request_and_wait(
+                "POST", path + "/count_tokens", body
+            )
             self.assertEqual(status, 200, payload)
             count = json.loads(payload)["input_tokens"]
-            status, _, payload = harness.request("POST", path, body)
+            status, _, payload = harness.request_and_wait("POST", path, body)
             self.assertEqual(status, 200, payload)
             prompt = runtime.requests[-1].frame.prompt_tokens
             self.assertIn(len(tokenizer), prompt)

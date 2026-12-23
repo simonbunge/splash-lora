@@ -55,7 +55,7 @@ class SamplingTests(HarnessTestCase):
                         app, "for_adapter_tokens", wraps=app.for_adapter_tokens
                     ) as view,
                 ):
-                    status, _, payload = harness.request(
+                    status, _, payload = harness.request_and_wait(
                         "POST", path, body(lora_adapter="example")
                     )
                 self.assertEqual(status, 200, payload)
@@ -80,7 +80,7 @@ class SamplingTests(HarnessTestCase):
         harness.server.startup_adapter = True
         runtime.adapter_replies = [{}, {}]
         for selector in ({}, {"lora_adapter": "base"}):
-            status, _, payload = harness.request(
+            status, _, payload = harness.request_and_wait(
                 "POST", "/v1/chat/completions", chat_body(**selector)
             )
             self.assertEqual(status, 200, payload)
@@ -107,12 +107,12 @@ class SamplingTests(HarnessTestCase):
             return {}
 
         with mock.patch.object(harness.backend, "adapter_command", side_effect=command):
-            status, _, payload = harness.request(
+            status, _, payload = harness.request_and_wait(
                 "POST", "/v1/responses", responses_body(lora_adapter="first")
             )
             self.assertEqual(status, 200, payload)
             response_id = json.loads(payload)["id"]
-            status, _, payload = harness.request(
+            status, _, payload = harness.request_and_wait(
                 "POST",
                 "/v1/responses",
                 responses_body(previous_response_id=response_id, lora_adapter="second"),
@@ -139,7 +139,7 @@ class SamplingTests(HarnessTestCase):
         harness = self.harness(runtime)
         for version in ("old", "old", "new"):
             runtime.adapter_replies.extend([{"version": version}, {}])
-            status, _, payload = harness.request(
+            status, _, payload = harness.request_and_wait(
                 "POST", "/v1/chat/completions", chat_body(lora_adapter="example")
             )
             self.assertEqual(status, 200, payload)
@@ -168,13 +168,11 @@ class SamplingTests(HarnessTestCase):
             with mock.patch.object(
                 harness.backend, "adapter_command", side_effect=command
             ):
-                status, _, _ = harness.request(
+                status, _, _ = harness.request_and_wait(
                     "POST",
                     "/v1/chat/completions",
                     chat_body(lora_adapter="example", temperature=3),
                 )
-                # The response can arrive before the handler releases its lease.
-                self.assertTrue(harness.server.connections.idle.wait(2))
             self.assertEqual(status, expected)
             if isinstance(pin_result, dict) and "error" in pin_result:
                 self.assertEqual(
