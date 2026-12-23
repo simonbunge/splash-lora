@@ -38,4 +38,3 @@ kernel void routed_lora_ax(device const bfloat *input [[buffer(0)]],
     scratch[(ulong(projection) * p.groupedRows + grouped) * p.maxRank + rank] = sum;
   }
 }
-
