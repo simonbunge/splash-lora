@@ -297,7 +297,7 @@ class JudgmentTests(HarnessTestCase):
             },
         ):
             route = "/v1/systemone" if "questions" in body else "/v1/judgments"
-            status, _, payload = harness.request("POST", route, body)
+            status, _, payload = harness.request_and_wait("POST", route, body)
             self.assertEqual(status, 200, payload)
         self.assertEqual(
             [request.frame.adapter for request in runtime.requests],
