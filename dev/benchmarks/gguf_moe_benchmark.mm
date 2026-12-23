@@ -123,12 +123,15 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
   const auto shared = [&](uint32_t rows, uint32_t k) {
     return shape.sharedSlices ? planes(sharedFormat, shape.sharedSlices * rows, k) : QuantizedSegment{};
   };
-  BlockMoeWeights gguf{routerSegment, sharedGateSegment,
-                       {planes(gateUpFormat, E * I, H), shared(I, H)},
-                       {planes(gateUpFormat, E * I, H), shared(I, H)},
-                       {planes(downFormat, E * H, I), shared(H, I)},
-                       upload(backend, scales.data(), scales.size() * sizeof(float), "moe-expert-scales"),
-                       splash::model::residentExpertSlots(backend, E), E};
+  BlockMoeWeights gguf{
+      .router = routerSegment,
+      .sharedScalarGate = sharedGateSegment,
+      .gate = {planes(gateUpFormat, E * I, H), shared(I, H)},
+      .up = {planes(gateUpFormat, E * I, H), shared(I, H)},
+      .down = {planes(downFormat, E * H, I), shared(H, I)},
+      .expertScales = upload(backend, scales.data(), scales.size() * sizeof(float), "moe-expert-scales"),
+      .slotTable = splash::model::residentExpertSlots(backend, E),
+      .slots = E};
   gguf.chunks = splash::ops::residentExpertChunks(gguf);
   if (shape.selectionBias)
     gguf.selectionBias = upload(backend, bias.data(), bias.size() * sizeof(float), "moe-selection-bias");
