@@ -1,5 +1,9 @@
 # Package
 
+> **Installing the LoRA fork?** [Build it from source](server.md#build-and-run).
+> The Homebrew tap, desktop downloads and update feed described below belong
+> to upstream Splash. They do not distribute this fork.
+
 Release archives contain no Hugging Face credentials.
 Users accessing private models supply their own `HF_TOKEN` or Hugging Face login.
 
