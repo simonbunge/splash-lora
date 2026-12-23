@@ -1197,13 +1197,9 @@ engine_sim_sanitizer_scenarios = "$$($(1) --list | grep -v -x -F $(foreach name,
 # with UndefinedBehavior (test-sanitizers-asan) and under ThreadSanitizer
 # (test-sanitizers-tsan), the two longest runs under ThreadSanitizer in parts
 # of their own (test-sanitizers-engine-sim-tsan and
-# test-sanitizers-cache-property-tsan). Each part builds only what it runs, so
-# hosted CI runs the four on runners of their own beside one another; and the
-# longest runs split, to run beside one another under make -j: cache-property's
-# three tests (a third of its time each) and, under ThreadSanitizer,
-# engine-sim's longest scenario (more than half its time) and the rest. Each
-# part takes at most 10 minutes there, where the 54 minutes of tests ran one
-# after another (12-02).
+# test-sanitizers-cache-property-tsan). Each part builds only what it runs.
+# Within a part, make -j can split cache-property's three tests and run
+# engine-sim's longest scenario alongside the others.
 SANITIZER_TSAN_ALONE := $(TEST_ENGINE_SIM_TSAN) $(TEST_CACHE_PROPERTY_TSAN)
 CACHE_PROPERTY_ASAN_TESTS := $(addprefix test-sanitizers-cache-property-asan-,runs take take-used)
 test-sanitizers: test-sanitizers-asan test-sanitizers-tsan test-sanitizers-engine-sim-tsan \
