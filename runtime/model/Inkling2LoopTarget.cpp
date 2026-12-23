@@ -1,6 +1,7 @@
 #include "model/Inkling2LoopTarget.hpp"
 
 #include "model/Inkling2Loop.hpp"
+#include "model/LoraAdapter.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/BlockResidualMix.hpp"
 #include "ops/MessageGate.hpp"
@@ -166,6 +167,7 @@ void Inkling2LoopTarget::addRestart(const PrefillStep &step) const {
 // which writes the states after its rows, stays a dispatch of its own.
 void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application) const {
   const Inkling2LoopLayerWeights &layer = weights_.layers[schedule_.weightLayer(application)];
+  step.weightLayer = schedule_.weightLayer(application);
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Inkling2LoopScratch &s = step.scratch;
   const uint32_t hidden = geometry_.hiddenSize;
@@ -217,7 +219,13 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
   step.ffn.residual = s.zeros;
   step.ffn.output = b.attentionOutput;
   step.ffn.scratch = b.moe;
-  ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
+  if (step.decode) {
+    step.ffn.lanes = step.decode->step.lanes;
+    step.ffn.laneRows = b.laneRows;
+  }
+  planSharedExpert(step, layer.ffn);
+  planRoutedExperts(step, layer.ffn);
+  addOwnedRouting(step, layer.ffn);
 }
 
 // Layer 0 reads its input itself; a sliding layer one mix of it, which its
@@ -317,7 +325,9 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   const ops::Linear &linear = this->linear(step);
   const bool full = schedule_.full(application);
   const uint32_t rows = step.rows, kvLayer = step.attentionLayer++, kvWidth = schedule_.shape.kvWidth;
-  linear.addProjection(step.graph, inputs[0], mixer.inputProjection, b.fullPacked, rows, b.linearScratch);
+  addOwnedProjection(step, LoraProjection::AttentionInput,
+                     {.input = inputs[0], .output = b.fullPacked, .scratch = b.linearScratch},
+                     mixer.inputProjection, linear.plan(mixer.inputProjection, rows));
   ops::ShortConvBuffers keys{.input = s.keys, .taps = mixer.keyConvolution, .output = s.convolvedKeys};
   ops::ShortConvBuffers values{.input = s.values, .taps = mixer.valueConvolution, .output = s.convolvedValues};
   const std::optional<ops::Projection> &keyValues = keyValues_[weightLayer];
@@ -372,9 +382,9 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
       step.graph, attention, layerRows, weights,
       {b.attentionPartials, b.attentionStatistics, s.attentionCounters}, sequences, historyTables, histories,
       attentionRows, output);
-  linear.add(step.graph,
-             {.input = b.attentionHidden, .output = b.attentionOutput, .scratch = b.linearScratch, .prepared = gated},
-             mixer.outputProjection, outputPlan);
+  addOwnedProjection(step, LoraProjection::AttentionOutput,
+                     {.input = b.attentionHidden, .output = b.attentionOutput, .scratch = b.linearScratch, .prepared = gated},
+                     mixer.outputProjection, outputPlan);
 }
 
 std::vector<ops::ShortConvCapture> Inkling2LoopTarget::convolutionCaptures(const PrefillStep &step) {
@@ -446,14 +456,19 @@ metal::MetalBuffer Inkling2LoopTarget::addPrefillEnd(PrefillStep &step) const {
       weights_.outputQuery, std::span(&weights_.finalNorm, 1), std::span(&output, 1),
       {.hidden = geometry_.hiddenSize, .stack = schedule_.headStates(), .queries = 1}, step.rows);
   addDraftCapture(step, schedule_.applications(), output);
-  if (const QwenTargetDecodeBuffers *d = step.decode)
-    addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch, {});
+  if (const QwenTargetDecodeBuffers *d = step.decode) {
+    const auto owners = loraOwners(step, LoraProjection::Head, vocabularyProjection(), false);
+    addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch, {},
+            {owners.data(), owners.size()}, step.lora.input);
+  }
   return output;
 }
 
 void Inkling2LoopTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                      metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
-  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
+                                      metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                                      std::span<const ops::LinearLoraRows> owners, metal::MetalBuffer loraInput) const {
+  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {}, owners,
+          std::move(loraInput));
 }
 
 void Inkling2LoopTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,

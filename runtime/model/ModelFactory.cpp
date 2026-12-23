@@ -102,7 +102,8 @@ namespace {
 // The target of `descriptor` in `root`, its images loaded into `images` as
 // `options` says.
 TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
-                         const ModelDescriptor &descriptor, const ModelLoadOptions &options) {
+                         const ModelDescriptor &descriptor, const ModelLoadOptions &options,
+                         std::string *baseFingerprint = nullptr, bool geometryOnly = false) {
   // The weights that stream from their files read on the engine's readers.
   const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
                                    .floorBytes = options.expertFloorBytes,
@@ -134,9 +135,14 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         throw std::invalid_argument("unknown target source");
       },
       descriptor.target);
+  const std::string &fingerprint = std::visit(
+      [](const auto &weights) -> const std::string & { return weights.manifestFingerprintSha256; }, target);
+  if (descriptor.lora && checkRequestAdapter(descriptor, root / "lora", fingerprint) != *descriptor.lora)
+    throw std::invalid_argument("LoRA adapter configuration changed while loading the target");
+  if (baseFingerprint) *baseFingerprint = fingerprint;
   // The root's LoRA adapter updates the projections it names (model/LoraAdapter.hpp).
   if (descriptor.lora)
-    std::visit([&](auto &weights) { attachLoraAdapter(backend, weights, root / "lora", *descriptor.lora); }, target);
+    std::visit([&](auto &weights) { attachLoraAdapter(backend, weights, root / "lora", *descriptor.lora, geometryOnly); }, target);
   return target;
 }
 
@@ -151,7 +157,8 @@ QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std
   images.release();
   const TargetWeights target =
       loadTarget(backend, images, root, descriptor,
-                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
+                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights},
+                 nullptr, true);
   return std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
 }
@@ -175,7 +182,7 @@ LoadedModel loadModel(metal::MetalBackend &backend,
     static_cast<void>(loraAdapterBytes(root / "lora", *result.descriptor.lora,
                                        std::visit([](const auto &layout) { return loraTargetShapes(layout); },
                                                   result.descriptor.target)));
-  result.target = loadTarget(backend, images, root, result.descriptor, options);
+  result.target = loadTarget(backend, images, root, result.descriptor, options, &result.targetBaseFingerprint);
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
 

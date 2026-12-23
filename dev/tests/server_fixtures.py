@@ -515,6 +515,8 @@ class FakeRuntime:
         self.status_event = native_peer.status_event()
         self.release_event = native_peer.status_event(weights=RELEASED_WEIGHTS)
         self.release_calls = 0
+        self.adapter_commands = []
+        self.adapter_replies = []
         # The GPU shares set (set_gpu_share), in order, and the last.
         self.gpu_shares = []
         self.gpu_share = None
@@ -548,6 +550,16 @@ class FakeRuntime:
         if not self.ready:
             raise engine_runtime.EngineUnhealthy("native process is not ready")
         return self.status_event
+
+    def adapter_command(self, operation, name="", path="", timeout=5.0, *, lease=0,
+                        expiry_unix_micros=0):
+        if not self.ready:
+            raise engine_runtime.EngineUnhealthy("native process is not ready")
+        if timeout <= 0:
+            raise TimeoutError("adapter command timed out")
+        self.adapter_commands.append((operation, name, lease, path, expiry_unix_micros))
+        reply = self.adapter_replies.pop(0)
+        return wire.StatusJsonEvent(len(self.adapter_commands), json.dumps(reply).encode())
 
     def release_weights(self, timeout=5.0):
         self.release_calls += 1

@@ -64,7 +64,7 @@ def unquoted(text):
     return text.replace(QUOTE, "")
 
 
-def added_tokens(tokenizer):
+def added_tokens(tokenizer, ordinary_tokens=()):
     """The tokens `tokenizer` adds beside its model's vocabulary, by their
     text: a chat template's turn and role tokens, its tags, an image's pad.
     It splits its input at each before anything else reads the text, and
@@ -76,12 +76,15 @@ def added_tokens(tokenizer):
     not encode on its own. A normalized one, as add_tokens adds them, is
     found in the normalized text, its literal text among others
     (PromptTokenizer.literal). A tokenizer that adds none splits nothing."""
+    ordinary_tokens = frozenset(ordinary_tokens)
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None:
         raise ValueError("tokenizer must be a fast tokenizer")
     tokens = {}
     for token_id, token in backend.get_added_tokens_decoder().items():
         text = token.content
+        if text in ordinary_tokens:
+            continue
         if token.lstrip or token.rstrip or token.single_word:
             raise ValueError(
                 f"tokenizer must find the added token {text!r} as its literal text"
@@ -262,10 +265,11 @@ class PromptTokenizer:
     # CPython stores each of a text that holds any past U+FFFF, as an emoji.
     BYTES_PER_TOKEN = 24
 
-    def __init__(self, tokenizer, marker, max_context, lanes, *, quote_literals=()):
+    def __init__(self, tokenizer, marker, max_context, lanes, *, quote_literals=(), ordinary_tokens=()):
+        ordinary_tokens = frozenset(ordinary_tokens)
         self.tokenizer = tokenizer
         self.marker = marker
-        self.added = added_tokens(tokenizer)
+        self.added = added_tokens(tokenizer, ordinary_tokens)
         backend = tokenizer.backend_tokenizer
         # Whether the tokenizer finds its added tokens as their literal text
         # alone. A normalized one, as add_tokens adds them, it finds in the
@@ -273,12 +277,17 @@ class PromptTokenizer:
         # too, as U+212A for a K, which no mark breaks: such a tokenizer's
         # prompts all encode as the text between the template's tokens.
         self.literal = backend.normalizer is None or not any(
-            token.normalized for token in backend.get_added_tokens_decoder().values()
+            token.normalized
+            for token in backend.get_added_tokens_decoder().values()
+            if token.content not in ordinary_tokens
         )
-        self._segmentable = self.literal and _segmentable(backend, self.added)
+        self._segmentable = not ordinary_tokens and self.literal and _segmentable(backend, self.added)
         # The marker is a boundary where it is one added token and no other
         # holds it.
-        self.enabled = [text for text in self.added if marker in text] == [marker]
+        self.enabled = [
+            token.content for token in backend.get_added_tokens_decoder().values()
+            if marker in token.content
+        ] == [marker]
         self.marker_id = self.added[marker] if self.enabled else None
         # Where an added token begins in a text, to mark it there: for each
         # first character of one, that character before the rest of any, or
@@ -302,10 +311,26 @@ class PromptTokenizer:
             # The tokenizer's own normalizer, pre-tokenizer and model, which
             # it shares, without its added tokens: how it encodes ordinary
             # text.
-            self._plain = Tokenizer(backend.model)
-            if backend.normalizer is not None:
-                self._plain.normalizer = backend.normalizer
-            self._plain.pre_tokenizer = backend.pre_tokenizer
+            if ordinary_tokens:
+                # Keep their original IDs while removing the control tokens:
+                # ordinary adapter tokens must still encode in client text.
+                plain = json.loads(backend.to_str())
+                plain["added_tokens"] = [
+                    token for token in plain["added_tokens"]
+                    if token["content"] in ordinary_tokens
+                ]
+                self._plain = Tokenizer.from_str(json.dumps(plain))
+                self._ordinary_ids = {
+                    self._plain.token_to_id(text): backend.token_to_id(text)
+                    for text in ordinary_tokens
+                    if self._plain.token_to_id(text) != backend.token_to_id(text)
+                }
+            else:
+                self._plain = Tokenizer(backend.model)
+                if backend.normalizer is not None:
+                    self._plain.normalizer = backend.normalizer
+                self._plain.pre_tokenizer = backend.pre_tokenizer
+                self._ordinary_ids = {}
         self.entries = LRUCache(
             self.BUDGET_PROMPTS * max_context * self.BYTES_PER_TOKEN,
             self.LANE_PROMPTS * lanes,
@@ -400,10 +425,15 @@ class PromptTokenizer:
             return self.raw_ids(text)
         parts = self._tokens.split(text)
         plain = self._plain_ids([unquoted(part) for part in parts[::2]])
-        tokens = next(plain)
+        def plain_ids(ids):
+            if self._ordinary_ids:
+                return [self._ordinary_ids.get(token, token) for token in ids]
+            return ids
+
+        tokens = plain_ids(next(plain))
         for token, following in zip(parts[1::2], plain):
             tokens.append(self.added[token])
-            tokens.extend(following)
+            tokens.extend(plain_ids(following))
         return tokens
 
     def encode(self, text, salt=0):

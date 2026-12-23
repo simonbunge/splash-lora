@@ -34,11 +34,13 @@ BACKEND_CONTROL_SOURCES := \
 	runtime/engine/Scheduler.cpp \
 	runtime/model/DraftContextPlan.cpp \
 	$(CACHE_SOURCES) \
+	runtime/model/AdapterRegistry.cpp \
 	runtime/engine/Engine.cpp \
 	runtime/engine/EngineMemory.cpp \
 	runtime/engine/PassCommand.cpp \
 	runtime/engine/WeightResidency.cpp
 NATIVE_RUNTIME_SOURCES := $(BACKEND_CONTROL_SOURCES) \
+	runtime/Wire.cpp \
 	runtime/engine/Protocol.cpp \
 	runtime/engine/NativeRuntime.cpp
 TEST_SLOT_FILE_ASAN := $(ENGINE_SANITIZER_BUILD)/slot-file-asan-ubsan
@@ -107,6 +109,7 @@ TEST_TRELLIS_LINEAR := $(ENGINE_TEST_BUILD)/trellis-linear
 TEST_TRELLIS_MOE := $(ENGINE_TEST_BUILD)/trellis-moe
 TEST_LORA_PROJECTION := $(ENGINE_TEST_BUILD)/lora-projection
 TEST_LORA_PEFT := $(ENGINE_TEST_BUILD)/lora-peft
+TEST_SAVED_LORA_MODULES := $(ENGINE_TEST_BUILD)/saved-lora-modules
 TEST_ANE_FFN := $(ENGINE_TEST_BUILD)/ane-ffn
 TEST_ANE_FFN_CALIBRATION := $(ENGINE_TEST_BUILD)/ane-ffn-calibration
 TEST_ANE_FFN_BREAKER := $(ENGINE_TEST_BUILD)/ane-ffn-breaker
@@ -321,6 +324,7 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_TRELLIS) $(TEST_TRELLIS_LINEAR) $(TEST_TRELLIS_MOE) \
 	$(TEST_LORA_PROJECTION) \
 	$(TEST_LORA_PEFT) \
+	$(TEST_SAVED_LORA_MODULES) \
 	$(TEST_ANE_FFN) \
 	$(TEST_ANE_PROGRAM_FAULTS) \
 	$(TEST_GGUF_DEQUANT) \
@@ -518,7 +522,8 @@ $(TEST_GGUF_PROJECTION): dev/tests/engine/gguf_projection_test.mm $(ENGINE_LIBRA
 $(TEST_TRELLIS): dev/tests/engine/trellis_test.mm $(ENGINE_LIBRARY) $(LIB)
 $(TEST_TRELLIS_LINEAR): dev/tests/engine/trellis_linear_test.mm $(ENGINE_LIBRARY) $(LIB)
 $(TEST_LORA_PROJECTION): dev/tests/engine/lora_projection_test.mm $(ENGINE_LIBRARY) $(LIB)
-$(TEST_LORA_PEFT): dev/tests/engine/lora_peft_test.mm $(ENGINE_LIBRARY) $(LIB)
+$(TEST_LORA_PEFT): dev/tests/engine/lora_peft_test.mm dev/tests/engine/ProtocolPeer.cpp $(ENGINE_LIBRARY) $(LIB)
+$(TEST_SAVED_LORA_MODULES): dev/tests/engine/saved_lora_modules_test.mm $(ENGINE_LIBRARY) $(LIB)
 $(TEST_ANE_FFN): dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_LIBRARY) $(LIB)
 $(TEST_ANE_PROGRAM_FAULTS): dev/tests/engine/ane_program_faults_test.mm \
 		$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_LIBRARY) $(LIB)
@@ -668,6 +673,7 @@ $(TEST_VISION_TOWER_BENCHMARK): dev/benchmarks/vision_tower_benchmark.mm $(ENGIN
 $(TEST_DENSE_LINEAR_BENCHMARK): dev/benchmarks/dense_linear_benchmark.mm $(ENGINE_LIBRARY) $(LIB)
 
 $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(TEST_TRELLIS) $(TEST_TRELLIS_LINEAR) $(TEST_LORA_PROJECTION) $(TEST_LORA_PEFT) \
+		$(TEST_SAVED_LORA_MODULES) \
 		$(TEST_ANE_FFN) \
 		$(TEST_ANE_PROGRAM_FAULTS) $(TEST_GGUF_DEQUANT) $(TEST_GGUF_ROTATION) \
 		$(TEST_GGUF_REFERENCE) $(TEST_GGUF_PLANNER) $(TEST_GGUF_PREPARATION) \
@@ -894,6 +900,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS_MOE) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_LORA_PROJECTION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_LORA_PEFT) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_SAVED_LORA_MODULES) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_ANE_FFN) $(LIB) kernels
 	$(TEST_ANE_FFN) $(LIB) split
 	$(TEST_ANE_FFN) $(LIB) faults
@@ -1102,7 +1109,7 @@ $(TEST_CACHE_PROPERTY) $(TEST_CACHE_PROPERTY_ASAN) $(TEST_CACHE_PROPERTY_TSAN): 
 		$(CACHE_SOURCES) runtime/engine/MemoryLedger.cpp runtime/model/SlotFile.cpp \
 		dev/tests/engine/cache_property_test.cpp
 $(TEST_PROTOCOL_TEST) $(TEST_PROTOCOL_ASAN) $(TEST_PROTOCOL_TSAN): \
-		runtime/engine/Protocol.cpp dev/tests/engine/ProtocolPeer.cpp \
+		runtime/Wire.cpp runtime/engine/Protocol.cpp dev/tests/engine/ProtocolPeer.cpp \
 		dev/tests/engine/protocol_test.cpp
 $(TEST_ENGINE_TEST) $(TEST_ENGINE_ASAN) $(TEST_ENGINE_TSAN): \
 		$(BACKEND_CONTROL_SOURCES) \

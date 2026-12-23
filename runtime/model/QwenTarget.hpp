@@ -3,6 +3,7 @@
 #include "Model.hpp"
 #include "QwenHybridLayout.hpp"
 #include "RopeScaling.hpp"
+#include "SavedLoraModules.hpp"
 #include "SpilledKvReads.hpp"
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
@@ -34,6 +35,8 @@ class PageStorage;
 } // namespace splash::kv
 
 namespace splash::model {
+
+enum class LoraProjection : uint8_t;
 
 // Every Qwen family binds these mixer tensors per layer, a GDN or an
 // attention; their FFNs differ.
@@ -72,6 +75,12 @@ class SparseRowStore;
 struct QwenTargetWeightsBase {
   ops::Projection logitsProjection;
   ops::EmbeddingWeights tokenEmbedding;
+  std::optional<ops::Projection> startupSavedHead;
+  std::optional<ops::QuantizedSegment> startupSavedEmbedding;
+  std::optional<PreparedEmbeddingLora> startupEmbeddingLora;
+  std::optional<PreparedEmbeddingTokens> startupEmbeddingTokens;
+  std::vector<metal::MetalBuffer> startupTimeBias;
+  uint32_t startupTokenizerSize = 0;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
   std::string manifestFingerprintSha256;
@@ -149,6 +158,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // target then runs as a dense FFN beside the MoE passes on scratch rows of
   // its own (Qwen4ExpTarget::addPrefillExperts, model/LoraAdapter.hpp).
   bool sharedExpertLora = false;
+  uint32_t routedLoraRank = 0;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();
@@ -273,6 +283,7 @@ struct QwenTargetStateCapture final {
 struct QwenTargetRequest final {
   std::span<const uint32_t> tokens;
   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
+  RequestAdapter adapter{};
 };
 
 // A run of a prompt chunk's rows, from chunk row `begin`, whose embedding
@@ -380,6 +391,7 @@ struct QwenTargetDecodeBuffers final {
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;
   metal::MetalBuffer logits;
+  metal::MetalBuffer inputTokens;
 };
 
 // A chunk of a prefill command: `rows` rows of its lanes' sequences, packed
@@ -388,11 +400,15 @@ struct QwenTargetDecodeBuffers final {
 // (ops::StepRows::laneCap), which the step's layout places
 // (QwenTargetPrefillBuffers::laneRows: the draft's selector writes it on the
 // device), its `rows` the step's.
+struct QwenLoraWorkspace final {
+  metal::MetalBuffer input, verifyIndices, sharedGate, sharedIntermediate, sharedOutput, routedScratch;
+};
 struct QwenTargetPrefillChunk final {
   QwenTargetPrefillBuffers buffers;
   std::span<const QwenTargetPrefillSequence> sequences;
   uint32_t rows = 0;
   const QwenTargetDecodeBuffers *decode = nullptr;
+  QwenLoraWorkspace lora{};
 };
 
 // The layers [first, end) of a prefill command one of its passes runs
@@ -500,11 +516,20 @@ template <class Weights>
   std::vector<const ops::BlockMoeWeights *> moeBlocks;
   for (const auto &layer : weights.layers) {
     includeMixer(geometry, layer.mixer);
-    if (const ops::BlockMoeWeights *block = qwenMoeBlock(layer)) moeBlocks.push_back(block);
+    if (const ops::BlockMoeWeights *block = qwenMoeBlock(layer)) {
+      moeBlocks.push_back(block);
+      if (block->sharedLora) {
+        geometry.sharedExpertLora = true;
+        geometry.include(block->sharedGateProjection);
+        geometry.include(block->sharedUpProjection);
+        geometry.include(block->sharedDownProjection);
+      }
+    }
     if (const std::optional<ops::SwiGluProjections> dense = denseFfn(layer)) includeDenseFfn(geometry, *dense);
   }
   includeFamilyProjections(geometry, weights);
   geometry.finish(moeBlocks, weights.logitsProjection);
+  if (weights.startupSavedHead) geometry.include(*weights.startupSavedHead);
   return geometry;
 }
 
@@ -596,7 +621,8 @@ public:
   // in a head of its own (addPrefill with a decode chunk).
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
-                            uint32_t rows, ops::LinearScratch scratch) const = 0;
+                            uint32_t rows, ops::LinearScratch scratch,
+                            std::span<const ops::LinearLoraRows> owners = {}, metal::MetalBuffer loraInput = {}) const = 0;
   // The inputs the target makes itself of a step's verify input, which the
   // draft's selector writes and addEmbedding gathers: none, but a family's
   // that reads them itself.
@@ -605,6 +631,11 @@ public:
   // (`hidden`), of its element (QwenTargetDimensions::residualElement).
   void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                     metal::MetalBuffer hidden, uint32_t rows) const;
+  [[nodiscard]] ops::LinearLoraRows headOwner(const RequestAdapter &adapter, uint32_t count) const;
+  [[nodiscard]] const ops::QuantizedSegment *savedEmbedding(const RequestAdapter &adapter) const;
+  void addSavedEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
+                         uint32_t rows, const RequestAdapter &adapter, uint32_t count,
+                         uint32_t first = 0, metal::MetalBuffer indices = {}, uint32_t indexBase = 0) const;
   // The rows a DFlash2 draft reads of `rows` tokens of its own (its anchor and
   // mask rows): the token table's bf16 rows, but a family's whose
   // first layer reads them through a norm of their own, which normalizes them
@@ -700,6 +731,7 @@ protected:
     // it splits, of every row (read rows alone run on the GPU).
     [[nodiscard]] bool splitsFfn() const noexcept { return aneFfn && readRows.empty(); }
     std::optional<ops::MoePlan> moe{};
+    bool routedLoraPlan = false;
     // The layer's MoE buffers, which its routing (addPrefillLayer), the
     // layer's load and its routed work (addPrefillExperts) share.
     ops::MoeBuffers ffn{};
@@ -712,6 +744,16 @@ protected:
     std::vector<uint32_t> readRows{};
     // A decode step's own buffers; none for a prompt chunk.
     const QwenTargetDecodeBuffers *decode = nullptr;
+    QwenLoraWorkspace lora{};
+    uint32_t weightLayer = 0;
+    struct Owner final {
+      const RequestAdapter *adapter = nullptr;
+      uint32_t count = 0;
+      metal::MetalBuffer indices;
+    };
+    using Owners = metal::InlineVector<ops::LinearLoraRows, ExecutionLimits::maximumBatchWidth>;
+    metal::InlineVector<Owner, ExecutionLimits::maximumBatchWidth> verifyOwners{};
+    bool selectsAdapter = false;
     [[nodiscard]] uint32_t outputRows() const noexcept {
       return readRows.empty() ? rows : static_cast<uint32_t>(readRows.size());
     }
@@ -719,6 +761,12 @@ protected:
       return std::span(chunks).first(sequences.size());
     }
   };
+
+  [[nodiscard]] PrefillStep::Owners loraOwners(const PrefillStep &step, LoraProjection target,
+                                               const ops::Projection &base, bool outputRows) const;
+  ops::PreparedInput addOwnedProjection(const PrefillStep &step, LoraProjection target, ops::LinearBuffers buffers,
+                                         const ops::Projection &base, const ops::LinearPlan &plan,
+                                         bool outputRows = false) const;
 
   // Where a mixer's output projection writes: `rows`, adding the projection
   // to `residual` when given.
@@ -762,7 +810,18 @@ protected:
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefillLayers(std::span<Step> steps, const Layers &layers,
                                                                  QwenPrefillLayers range) const {
     if (!range.first)
-      for (Step &step : steps) layers.addPrefillBegin(step);
+      for (Step &step : steps) {
+        if (step.decode) {
+          if (step.verifyOwners.empty())
+            addSavedEmbedding(step.graph, step.decode->inputTokens, step.buffers.hidden[0], step.rows,
+                              step.sequences.front().request.adapter, step.rows);
+          else
+            for (const auto &owner : step.verifyOwners)
+              addSavedEmbedding(step.graph, step.decode->inputTokens, step.buffers.hidden[0], step.rows,
+                                *owner.adapter, owner.count, 0, owner.indices);
+        }
+        layers.addPrefillBegin(step);
+      }
     for (uint32_t index = 0; index < range.first; ++index)
       for (Step &step : steps) ++(layers.attends(index) ? step.attentionLayer : step.gdnLayer);
     std::vector<ops::MoeLoadPart> parts;
@@ -770,7 +829,10 @@ protected:
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});
     for (uint32_t index = range.first; index < range.end; ++index) {
       const uint32_t attentionLayer = steps.front().attentionLayer;
-      for (Step &step : steps) layers.addPrefillLayer(step, index);
+      for (Step &step : steps) {
+        step.weightLayer = index;
+        layers.addPrefillLayer(step, index);
+      }
       // The last step's split FFN joins once the first step's next mixer is
       // encoded, so that the Neural Engine runs it beside that mixer
       // (AneFfn); here where no other step's mixer comes next, or where the
@@ -876,12 +938,18 @@ protected:
   [[nodiscard]] ops::LinearInput denseFfnInput(const PrefillStep &step, ops::SwiGluProjections ffn) const;
   void addPrefillMoeRouting(PrefillStep &step, const ops::NormWeights &norm, const ops::BlockMoeWeights &ffn,
                             metal::MetalBuffer residual, metal::MetalBuffer output) const;
+  void planSharedExpert(PrefillStep &step, const ops::BlockMoeWeights &ffn) const;
+  void addOwnedRouting(PrefillStep &step, const ops::BlockMoeWeights &ffn, bool lastOnly = false) const;
+  void planRoutedExperts(PrefillStep &step, const ops::BlockMoeWeights &ffn) const;
+  void addSharedExpert(PrefillStep &step, const ops::BlockMoeWeights &ffn, metal::MetalBuffer gateScratch,
+                       metal::MetalBuffer intermediate, metal::MetalBuffer zeros, metal::MetalBuffer output) const;
   // The head of a target whose last layer's rows read a final RMS norm,
   // `finalNorm`, into `finalHidden`, as addHeadBatch takes them, on
   // `linear`'s plans (addHead).
   void addNormalizedHead(metal::CommandGraph &graph, const ops::Linear &linear, const ops::NormWeights &finalNorm,
                          metal::MetalBuffer hidden, metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
-                         uint32_t rows, ops::LinearScratch scratch) const;
+                         uint32_t rows, ops::LinearScratch scratch, std::span<const ops::LinearLoraRows> owners = {},
+                         metal::MetalBuffer loraInput = {}) const;
   // The vocabulary head of `rows` rows of `input` into fp32 logits on
   // `linear`, its command's plans as every other projection's (a decode
   // step's linear(step), a batch of first tokens' operators_.linear()), and
@@ -892,7 +960,8 @@ protected:
   // step's row tensors hold (ops::Linear::headStorageRows, stepStorageRows).
   void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
-               ops::PreparedInput prepared) const;
+               ops::PreparedInput prepared, std::span<const ops::LinearLoraRows> owners = {},
+               metal::MetalBuffer loraInput = {}) const;
   // The plans of a step's projections: a decode step's or a prompt chunk's
   // (ops::StepKind).
   [[nodiscard]] const ops::Linear &linear(const PrefillStep &step) const noexcept {

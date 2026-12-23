@@ -221,6 +221,7 @@ LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destin
 
 LinearPlan LinearPlan::sums() const {
   const LinearWorkload w{workload_.matrix, workload_.rows, LinearEpilogue::None};
+  if (trellis_) return LinearPlan(w, config_, FloatOutput::Float32, block_);
   LinearPlan plan(w, config_, FloatOutput::Float32);
   plan.rotated_ = rotated_;
   return plan;
@@ -249,7 +250,7 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
       calibration_.matmulLanes == MatmulLanes::Quads && rows > kMatrixGroupRows ? prefillStorageRows(rows) : 0;
   for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate}) {
     if ((epilogue == LinearEpilogue::GateUp && rows > kMaximumDecodeTileRows) ||
-        (epilogue == LinearEpilogue::UpWithGate && !shape.loraValues))
+        (epilogue == LinearEpilogue::UpWithGate && !shape.loraValues && !shape.replacement))
       continue;
     const LinearWorkload w{{shape.outputSize, shape.inputSize}, rows, epilogue};
     validate(w);
@@ -282,19 +283,36 @@ LinearInput Linear::headInput(const Projection &head, uint32_t rows) const {
 }
 
 PreparedInput Linear::addHead(metal::CommandGraph &graph, const metal::MetalBackend &backend, LinearBuffers buffers,
-                              const Projection &head, uint32_t rows) const {
+                              const Projection &head, uint32_t rows, std::span<const LinearLoraRows> owners,
+                              LogitFinishValues finish) const {
+  if (std::ranges::any_of(owners, [](const auto &owner) { return owner.count && owner.savedHead; })) {
+    lora::addOwnedHead(graph, backend, *this, head, buffers, rows, owners, finish);
+    return {};
+  }
   const LinearPlan whole = plan(head, rows);
   const uint32_t passRows = headPassRows(rows, whole.configuration().tile);
-  if (passRows == rows) return add(graph, std::move(buffers), head, whole);
+  if (passRows == rows) return add(graph, std::move(buffers), head, whole, nullptr, owners);
+  const bool updated = owners.empty() ? bool(head.lora) || bool(head.replacement)
+      : std::ranges::any_of(owners, [](const auto &owner) {
+          return owner.count && ((owner.update && bool(*owner.update)) ||
+                                 (owner.replacement && bool(*owner.replacement)));
+        });
+  const metal::MetalBuffer sums = updated && head.destination != FloatOutput::Float32
+                                      ? buffers.scratch.loraRows : buffers.output;
   const uint64_t inputRow = uint64_t{head.inputSize} * sizeof(uint16_t),
-                 outputRow = uint64_t{head.outputSize} * elementBytes(head.destination);
+                 outputRow = uint64_t{head.outputSize} * (updated ? sizeof(float) : elementBytes(head.destination));
   for (uint32_t first = 0; first < rows; first += passRows) {
     const LinearPlan pass = plan(head, std::min(rows - first, passRows));
-    add(graph,
-        {.input = backend.view(buffers.input, first * inputRow, pass.storageRows() * inputRow),
-         .output = backend.view(buffers.output, first * outputRow, pass.storageRows() * outputRow),
-         .scratch = buffers.scratch},
-        head, pass);
+    LinearBuffers part{.input = backend.view(buffers.input, first * inputRow, pass.storageRows() * inputRow),
+                       .output = backend.view(sums, first * outputRow, pass.storageRows() * outputRow),
+                       .scratch = buffers.scratch};
+    if (updated) addPlan(graph, std::move(part), head, pass.sums(), nullptr);
+    else addPlan(graph, std::move(part), head, pass, nullptr);
+  }
+  if (updated) {
+    const LinearLoraRows uniform{rows, &head.lora, {}, 0, nullptr, &head.replacement};
+    lora::addUpdates(graph, *this, buffers, head, whole, sums, step_ == StepKind::Decode,
+                     owners.empty() ? std::span(&uniform, 1) : owners);
   }
   return {};
 }
@@ -355,8 +373,13 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
     const FloatOutput destination = shape.float32Output ? FloatOutput::Float32 : FloatOutput::BFloat16;
     const LinearMatrix matrix{shape.outputSize, shape.inputSize};
     LinearScratchSize bound;
-    bound.rotated =
-        trellisRotatedBytes(storageRows(rows, shape), shape.inputSize, shape.rotationBlock, elementBytes(destination));
+    const uint32_t storage = storageRows(rows, shape);
+    bound.rotated = trellisRotatedBytes(storage, shape.inputSize, shape.rotationBlock,
+                                        elementBytes(shape.loraValues || shape.replacement ? FloatOutput::Float32 : destination));
+    if (shape.loraValues || shape.replacement) {
+      bound.loraDown = lora::rowsBytes(storage, shape.loraValues);
+      if (!shape.float32Output) bound.loraRows = uint64_t{storage} * shape.outputSize * sizeof(float);
+    }
     for (uint32_t count = 1; count <= std::min(rows, kMaximumDecodeTileRows); ++count)
       for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
         if (epilogue == LinearEpilogue::Residual && shape.float32Output) continue;
@@ -381,7 +404,7 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
     for (const auto epilogue :
          {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate})
       if ((epilogue != LinearEpilogue::GateUp || count <= kMaximumDecodeTileRows) &&
-          (epilogue != LinearEpilogue::UpWithGate || shape.loraValues))
+          (epilogue != LinearEpilogue::UpWithGate || shape.loraValues || shape.replacement))
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
   };
   const uint32_t decodeRows = std::max(kMaximumStagedRows, decodeTileRows(calibration_.projection, step_));
@@ -402,7 +425,7 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
   // Updated projections use the scratch in sequence, including gate and up.
   // An fp32 output already provides storage for the base projection's sums.
-  if (shape.loraValues) {
+  if (shape.loraValues || shape.replacement) {
     bound.loraDown = lora::rowsBytes(storage, shape.loraValues);
     if (!shape.float32Output) bound.loraRows = uint64_t{storage} * shape.outputSize * sizeof(float);
   }
@@ -470,17 +493,50 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
 }
 
 PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Projection &p,
-                          const LinearPlan &selected, const Projection *gate) const {
-  if (!p.lora && !(gate && gate->lora)) return addPlan(graph, std::move(b), p, selected, gate);
+                          const LinearPlan &selected, const Projection *gate,
+                          std::span<const LinearLoraRows> owners) const {
+  const bool updated = owners.empty() ? bool(p.lora) || bool(p.replacement)
+                                      : std::ranges::any_of(owners, [](const auto &owner) {
+                                          return owner.count && ((owner.update && bool(*owner.update)) ||
+                                                                 (owner.replacement && bool(*owner.replacement)));
+                                        });
+  if (!updated && !(gate && (gate->lora || gate->replacement)))
+    return addPlan(graph, std::move(b), p, selected, gate);
   if (gate) throw std::logic_error("updated gate and up projections require separate plans");
   // The plan's sums in fp32, into its fp32 destination or the scratch's rows, which lora_tile turns into the
   // plan's output: the update added, then the plan's epilogue, rounded once.
   const metal::MetalBuffer sums = selected.destination() == FloatOutput::Float32 ? b.output : b.scratch.loraRows;
-  LinearBuffers plain = b;
-  plain.output = sums;
-  plain.residual = {};
-  const PreparedInput prepared = addPlan(graph, std::move(plain), p, selected.sums(), nullptr);
-  lora::addUpdate(graph, *this, b, p, selected, sums, step_ == StepKind::Decode);
+  const LinearLoraRows uniform{selected.workload().rows, &p.lora, {}, 0, nullptr, &p.replacement};
+  const auto rows = owners.empty() ? std::span(&uniform, 1) : owners;
+  // Only contiguous owners prove coverage on the CPU. Indexed owners can
+  // include padding, so their row count alone cannot establish coverage.
+  uint32_t coveredRows = 0;
+  const auto fullyReplaced = [&](const LinearLoraRows &owner) {
+    if (!owner.count) return true;
+    if (owner.indices || !owner.replacement || !*owner.replacement ||
+        owner.count > selected.workload().rows - coveredRows)
+      return false;
+    coveredRows += owner.count;
+    uint64_t column = 0;
+    while (column < p.outputSize) {
+      uint64_t end = column;
+      for (const auto &slice : owner.replacement->slices)
+        if (slice.column <= column)
+          end = std::max(end, uint64_t{slice.column} + slice.rows);
+      if (end == column) return false;
+      column = end;
+    }
+    return true;
+  };
+  const bool skipBase = std::ranges::all_of(rows, fullyReplaced) && coveredRows == selected.workload().rows;
+  PreparedInput prepared = b.prepared;
+  if (!skipBase) {
+    LinearBuffers plain = b;
+    plain.output = sums;
+    plain.residual = {};
+    prepared = addPlan(graph, std::move(plain), p, selected.sums(), nullptr);
+  }
+  lora::addUpdates(graph, *this, b, p, selected, sums, step_ == StepKind::Decode, rows);
   return prepared;
 }
 
@@ -498,11 +554,21 @@ void Linear::addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffe
 // A chunk's rows decide whether its plans run the pair as one, so that a plan
 // of some of its rows computes them as the chunk's does.
 bool Linear::pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
-  return (chunkRows ? chunkRows : rows) <= kMaximumDecodeTileRows && !ffn.gate->lora && !ffn.up->lora;
+  return (chunkRows ? chunkRows : rows) <= kMaximumDecodeTileRows && !ffn.gate->lora && !ffn.up->lora &&
+         !ffn.gate->replacement && !ffn.up->replacement;
 }
 
-LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
-  if (pairs(ffn, rows, chunkRows)) return plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows).input();
+bool SwiGluLoraRows::separatesGate() const noexcept {
+  const auto updated = [](const LinearLoraRows &owner) {
+    return owner.count && ((owner.update && bool(*owner.update)) || (owner.replacement && bool(*owner.replacement)));
+  };
+  return std::ranges::any_of(gate, updated) || std::ranges::any_of(up, updated);
+}
+
+LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows,
+                                bool separateGate) const {
+  if (!separateGate && pairs(ffn, rows, chunkRows))
+    return plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows).input();
   return plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows).input();
 }
 
@@ -527,28 +593,33 @@ uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) co
 }
 
 void Linear::addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
-                       uint32_t rows, uint32_t chunkRows, PreparedInput normalized) const {
-  if (pairs(ffn, rows, chunkRows)) {
+                       uint32_t rows, uint32_t chunkRows, PreparedInput normalized,
+                       const SwiGluLoraRows &owners) const {
+  if (!owners.separatesGate() && pairs(ffn, rows, chunkRows)) {
     add(graph,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,
          .prepared = normalized},
         *ffn.up, plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows), ffn.gate);
   } else {
     normalized = add(graph,
-                     {.input = b.normalized, .output = b.gateScratch, .scratch = b.scratch, .prepared = normalized},
-                     *ffn.gate, plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows));
+                     {.input = b.normalized, .output = b.gateScratch, .scratch = b.scratch, .prepared = normalized,
+                      .loraInput = owners.input},
+                     *ffn.gate, plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows), nullptr, owners.gate);
     add(graph,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,
-         .prepared = normalized},
-        *ffn.up, plan(*ffn.up, rows, LinearEpilogue::UpWithGate, nullptr, chunkRows));
+         .prepared = normalized, .loraInput = owners.input},
+        *ffn.up, plan(*ffn.up, rows, LinearEpilogue::UpWithGate, nullptr, chunkRows), nullptr, owners.up);
   }
 }
 
 void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
                        metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows,
-                       PreparedInput normalized) const {
-  addGateUp(graph, ffn, b, rows, chunkRows, normalized);
-  addResidualProjection(graph, b.intermediate, *ffn.down, residual, output, rows, b.scratch, chunkRows);
+                       PreparedInput normalized, const SwiGluLoraRows &owners) const {
+  addGateUp(graph, ffn, b, rows, chunkRows, normalized, owners);
+  const auto epilogue = residual ? LinearEpilogue::Residual : LinearEpilogue::None;
+  add(graph, {.input = b.intermediate, .output = output, .residual = residual, .scratch = b.scratch,
+              .loraInput = owners.input},
+      *ffn.down, plan(*ffn.down, rows, epilogue, nullptr, chunkRows), nullptr, owners.down);
 }
 
 } // namespace splash::ops

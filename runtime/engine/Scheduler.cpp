@@ -479,6 +479,9 @@ LaneShape Scheduler::shapeOf(uint64_t id, const PlanInputs &in) const {
 
 Scheduler::Lane Scheduler::lane(const Request &request, uint32_t processed, const PlanInputs &in) const {
   Lane result{.request = &request, .processed = processed, .shape = shapeOf(request.spec.id, in)};
+  // An invocation ends the unadapted segment even inside an attention tile.
+  if (const auto start = result.shape.adapterActivation; start && processed < *start)
+    result.shape.rowCap = std::min(result.shape.rowCap, *start - processed);
   result.overdue =
       request.overtaken >= overdueAfter(result) && (longPromptCredit_ >= 0.0 || !longPrompt(result));
   return result;
@@ -518,9 +521,8 @@ uint32_t Scheduler::groupRows(const Lane &lane) const {
 }
 
 uint32_t Scheduler::ownRows(const Lane &lane) const {
-  return tilesDown(std::min({uncontendedRows(lane.remaining(), groupRows(lane)), limits_.commandRows,
-                             lane.shape.rowCap}),
-                   lane.remaining());
+  const uint32_t rows = std::min(uncontendedRows(lane.remaining(), groupRows(lane)), limits_.commandRows);
+  return std::min(lane.shape.rowCap, tilesDown(rows, lane.remaining()));
 }
 
 bool Scheduler::contended(RequestPriority priority) const {
@@ -717,6 +719,13 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   for (auto view = ready.begin() + 1; view != ready.end(); ++view) {
     if (view->request->spec.priority != tier || lanes.size() == limits_.lanes)
       break;
+    // Routed updates disable resident int8 passes for every lane in a command.
+    const auto routed = [](const Lane &lane) {
+      return !lane.shape.adapterActivation || lane.processed >= *lane.shape.adapterActivation
+          ? lane.shape.routedAdapter : nullptr;
+    };
+    if (routed(*view) != routed(leader))
+      continue;
     // A lane that runs in passes joins only a command that does.
     if (groups(*view) && !group)
       continue;
@@ -724,8 +733,8 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     // groupRows rows or its row cap this tick: those past its whole commands,
     // not past ownRows' even split of them (8492 rows alone run as 6144 and
     // 2348; 300 of them spare one), up to whole tiles (851 join as 856).
-    const uint32_t rows = std::min(
-        view->remaining(), tilesUp((view->remaining() - 1) % std::min(groupRows(*view), view->shape.rowCap) + 1));
+    const uint32_t cap = std::min(groupRows(*view), view->shape.rowCap);
+    const uint32_t rows = std::min({view->remaining(), cap, tilesUp((view->remaining() - 1) % cap + 1)});
     // A first token waits for every lane in the command. If the leader
     // finishes its prompt here, take multiple chunks from a joiner only
     // when they finish its prompt too. A bounded promotion never brings

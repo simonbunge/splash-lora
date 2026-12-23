@@ -655,9 +655,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
-        # model, those it sets itself and the effort of every request.
-        # Check the app's table (LaunchOption.all, docs/package.md) both ways.
-        # A removed flag would fail every start, and a new one would never show.
+        # model, those it sets itself and CLI-only adapter management and
+        # reasoning effort. Check the app's table both ways.
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -673,6 +672,7 @@ class LauncherTests(unittest.TestCase):
             "--draft-revision",
             "--mmproj",
             "--lora",
+            "--lora-root",
             "--chat-template-file",
             "--reasoning-effort",
         }

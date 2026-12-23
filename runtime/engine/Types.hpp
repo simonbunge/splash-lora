@@ -65,6 +65,16 @@ struct CacheSalt final {
   bool operator==(const CacheSalt &) const = default;
 };
 
+// The immutable adapter's computation fingerprint, not its replaceable alias.
+// Absence uses the same keys as before per-request adapters.
+struct AdapterCacheKey final {
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  // One plus the invocation start; zero preserves ordinary adapter keys.
+  uint64_t activation = 0;
+  bool operator==(const AdapterCacheKey &) const = default;
+};
+
 struct EngineRequest final {
   uint64_t id = 0;
   RequestPriority priority = RequestPriority::Normal;
@@ -97,11 +107,19 @@ struct EngineRequest final {
   // Set only for a request whose thinking a budget caps.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
+  AdapterCacheKey adapterCacheKey{};
+  // nullopt selects the startup adapter; a null pointer explicitly selects base.
+  std::optional<std::shared_ptr<const model::PreparedLoraAdapter>> adapter;
+  std::optional<uint32_t> adapterActivation{};
+  uint32_t adapterTokenizerSize = 0;
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
-    return {id,           prompt,   images,     imagePixels,
-            maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+    ModelRequest view{id,           prompt,   images,     imagePixels,
+                      maxNewTokens, sampling, constraint, scoreTokens,
+                      flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+    view.adapter = adapter;
+    view.adapterActivation = adapterActivation;
+    return view;
   }
 };
 

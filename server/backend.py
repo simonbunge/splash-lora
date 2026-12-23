@@ -263,6 +263,10 @@ class Job:
     requested_max_new_tokens: int | None = None
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
+    adapter: str = ""
+    adapter_lease: int = 0
+    adapter_version: str = ""
+    tokenizer: object | None = None
     latency: RequestLatency | None = None
 
     @property
@@ -1428,6 +1432,8 @@ class NativeBackend:
             generation_prompt_tokens=job.generation_prompt_tokens,
             flags=flags,
             cache_salt=job.cache_salt,
+            adapter=job.adapter,
+            adapter_lease=job.adapter_lease,
             thinking_budget=budget,
             head_tokens=job.head_tokens,
         )
@@ -1435,7 +1441,7 @@ class NativeBackend:
             frame,
             job.deadline,
             self._mask_provider(job),
-            wire.request_fingerprint(frame),
+            wire.request_fingerprint(frame, adapter_version=job.adapter_version),
             job.pixel_provider,
         )
 
@@ -1504,7 +1510,30 @@ class NativeBackend:
             timeout,
         )
 
-    def _ask_engine(self, ask, timeout):
+    def adapter_command(self, operation, name="", path="", timeout=5.0, *, lease=0,
+                        expiry_unix_micros=0):
+        try:
+            return self._ask_engine(
+                lambda timeout: self.runtime.adapter_command(
+                    operation, name, path, timeout=timeout, lease=lease,
+                    expiry_unix_micros=expiry_unix_micros
+                ),
+                timeout,
+                status=False,
+            )
+        except APIError as error:
+            if operation != wire.AdapterCommandKind.LIST and error.status == 503:
+                # The engine can commit just before its deadline and lose or
+                # delay the response. Do not invite a blind mutation retry.
+                raise APIError(
+                    503,
+                    "adapter command outcome is unknown; inspect the adapter list before retrying",
+                    "adapter_outcome_unknown",
+                    retry_after=None,
+                ) from None
+            raise
+
+    def _ask_engine(self, ask, timeout, *, status=True):
         """Asks the engine through `ask`, a runtime call that takes the
         timeout, and returns the status it answers with (None where `ask`
         returns None); a 503 where it does not answer in time."""
@@ -1529,6 +1558,11 @@ class NativeBackend:
             raise self.refusal() or self._api_error(error) from None
         if event is None:
             return None
+        if not status:
+            result = json_codec.loads(event.json)
+            if not isinstance(result, dict):
+                raise ValueError("native adapter response must be an object")
+            return result
         snapshot = self._decode_status_event(event)
         self._cache_status(snapshot, restarts)
         return snapshot
@@ -1548,7 +1582,7 @@ class NativeBackend:
 
         chat_format = job.chat_format
         streamer = CallbackStreamer(
-            self.tokenizer,
+            job.tokenizer if job.tokenizer is not None else self.tokenizer,
             emit,
             job.stop_sequences,
             stop_matched,
