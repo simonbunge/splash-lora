@@ -1094,6 +1094,7 @@ def main_args(**overrides):
             "host": "127.0.0.1",
             "allowed_host": [],
             "allowed_origin": [],
+            "lora_root": None,
             "api_key": None,
             "allow_idle_sleep": False,
             "no_webui": False,
