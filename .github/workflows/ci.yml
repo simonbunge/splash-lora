@@ -85,9 +85,9 @@ jobs:
         uses: ./.github/actions/metal-toolchain
       - name: Install Python and fish for the completion tests
         run: brew install python@${{ matrix.python-version }} fish
-      # The test modules two at a time, a process each (dev/tools/python_tests.py).
+      # Use unittest discovery so the test modules share one interpreter and imports.
       - name: Run the Python tests and source checks
         run: |
-          make -j"$(sysctl -n hw.ncpu)" check-python PYTHON_TEST_JOBS=2 PYTHON_CANDIDATES="$(brew --prefix python@${{ matrix.python-version }})/bin/python${{ matrix.python-version }}"
+          make -j"$(sysctl -n hw.ncpu)" check-python PYTHON_CANDIDATES="$(brew --prefix python@${{ matrix.python-version }})/bin/python${{ matrix.python-version }}"
           actual=$(.venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
           test "$actual" = "${{ matrix.python-version }}"

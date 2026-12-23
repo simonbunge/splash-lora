@@ -173,6 +173,8 @@ class SamplingTests(HarnessTestCase):
                     "/v1/chat/completions",
                     chat_body(lora_adapter="example", temperature=3),
                 )
+                # The response can arrive before the handler releases its lease.
+                self.assertTrue(harness.server.connections.idle.wait(2))
             self.assertEqual(status, expected)
             if isinstance(pin_result, dict) and "error" in pin_result:
                 self.assertEqual(
