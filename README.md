@@ -1,5 +1,7 @@
 # Splash with LoRA for M1 and M2
 
+[![Splash CI](https://github.com/simonbunge/splash-lora-m1/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/simonbunge/splash-lora-m1/actions/workflows/ci.yml)
+
 Serve a coding adapter, a chat adapter and the original model from **one loaded
 copy of the base weights**. Each request chooses which to use. You can replace
 an adapter while a response is streaming without restarting Splash or changing
@@ -75,7 +77,6 @@ The overview and installation links below describe the upstream projects.
 Inco’s desktop download and Homebrew package install upstream Splash, not
 this LoRA fork.
 
-[![Upstream CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)
 
