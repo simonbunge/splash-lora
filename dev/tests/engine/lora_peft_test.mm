@@ -3214,7 +3214,9 @@ void live(const char *metallib) {
   const model::AdapterReuse reuse = [&](std::string_view source) {
     return source == resident->sourceFingerprint() ? resident : nullptr;
   };
-  const metal::AllocationAdmission refuse = [](uint64_t, const auto &) {
+  uint64_t refusedBytes = 0;
+  const metal::AllocationAdmission refuse = [&](uint64_t bytes, const auto &) {
+    refusedBytes = bytes;
     return metal::AllocationFailure::EngineBudget;
   };
   test::require(targetRuntime.prepareRequestAdapter(copy, refuse, reuse, true, owner) == resident,
@@ -3224,6 +3226,10 @@ void live(const char *metallib) {
     throw std::runtime_error("different invocation settings reused the resident adapter");
   } catch (const metal::MetalAllocationError &error) {
     test::require(error.failure() == metal::AllocationFailure::EngineBudget, "unexpected admission failure");
+    const std::string message = error.what();
+    test::require(refusedBytes && message.find(std::to_string(refusedBytes) + " bytes") != std::string::npos &&
+                      message.find("engine memory budget exceeded") != std::string::npos,
+                  "adapter registration omitted the refused size or cause");
   }
 
   test::require(prefillBytes() > basePrefill, "the test did not allocate adapter workspace");
