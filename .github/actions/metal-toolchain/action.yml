@@ -15,6 +15,12 @@ runs:
     # the 68 jobs that failed from 11-19 to 12-01 failed there, before any
     # test ran. The exported component (840 MB) is cached by Xcode's build, so
     # Apple is asked only when Xcode changes.
+    - name: Select the newest stable Xcode on the hosted Mac
+      shell: bash
+      run: |
+        xcode=$(ls -d /Applications/Xcode_[0-9]*.app | grep -viE 'beta|rc|release_candidate' | sort -V | tail -n 1)
+        sudo xcode-select -s "$xcode"
+        xcodebuild -version
     - name: Find Xcode's build
       id: xcode
       shell: bash

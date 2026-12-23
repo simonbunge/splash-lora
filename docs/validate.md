@@ -43,7 +43,10 @@ not see two arguments of a dispatch, or two entries of its table of addresses,
 that are bound to the same memory. Bind none to memory that the kernel writes
 through another, unless the kernel does not use it.
 
-Hosted CI runs the CPU checks and `check-native-build` in one job,
+[Splash CI](../.github/workflows/ci.yml) runs on GitHub-hosted Apple silicon
+(`macos-26`) for pushes to `main`, pull requests and manual runs. It compiles
+Metal shaders but does not run inference or download model weights. It checks
+Python 3.12–3.14, runs the source and CPU checks and `check-native-build` in one job,
 `check-app` in another and `test-sanitizers` in four beside them, a part
 each (`test-sanitizers-asan`, `test-sanitizers-tsan`,
 `test-sanitizers-engine-sim-tsan` and `test-sanitizers-cache-property-tsan`).
@@ -51,6 +54,13 @@ each (`test-sanitizers-asan`, `test-sanitizers-tsan`,
 plane's (`engine`, `native-engine-loop`, the cache, protocol and transport
 tests) among them, under AddressSanitizer with UndefinedBehavior and under
 ThreadSanitizer.
+
+[Hardware release checks](../.github/workflows/hardware.yml) run only when
+started manually in Actions. Supply a JSON array of runner labels, one per
+self-hosted Apple silicon Mac with a supported GPU and a `RUNNER_BASELINE`
+build. The default is `["splash-metal"]`. With multiple Macs the workflow
+also compares their weight images. These jobs are not required to merge.
+
 `make test-sanitizers-metal` runs the Metal tests of the backend
 (`metal-backend`'s `behaviour` tests: its host-step runner shares each
 command's steps with the thread that encodes it) and of the
