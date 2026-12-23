@@ -45,11 +45,11 @@ through another, unless the kernel does not use it.
 
 [Splash CI](../.github/workflows/ci.yml) runs on GitHub-hosted Apple silicon
 (`macos-26`) for pushes to `main`, pull requests and manual runs. It compiles
-Metal shaders but does not run inference or download model weights. It checks
-Python 3.12–3.14, runs the source and CPU checks and `check-native-build` in one job,
-`check-app` in another and `test-sanitizers` in four beside them, a part
-each (`test-sanitizers-asan`, `test-sanitizers-tsan`,
-`test-sanitizers-engine-sim-tsan` and `test-sanitizers-cache-property-tsan`).
+Metal shaders but does not run inference or download model weights. One Mac
+runs the source checks, native builds, CPU tests, desktop app tests, Python
+checks (3.12, 3.13 and 3.14 in separate environments) and all four sanitizer
+suites in sequence. The required check is **macOS build and tests**.
+
 `make test-sanitizers` runs the CPU tests that start threads, the control
 plane's (`engine`, `native-engine-loop`, the cache, protocol and transport
 tests) among them, under AddressSanitizer with UndefinedBehavior and under

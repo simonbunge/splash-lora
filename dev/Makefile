@@ -139,9 +139,7 @@ kernel-memory-check: platform-check install-environment $(PRODUCTION_AIRS)
 # are added; discovered from the checkout root (-t .), a module has the package
 # name it is imported by, so none loads twice. The installer tests check
 # configurations with the engine. With PYTHON_TEST_JOBS above 1 the same modules
-# run that many at a time, a process each (dev/tools/python_tests.py), as hosted
-# CI runs them: 4 on its 6 cores, in 3 minutes where they took 11 one after
-# another (12-02).
+# run that many at a time, a process each (dev/tools/python_tests.py).
 test-python: install-development $(TARGET)
 	$(if $(filter-out 1,$(PYTHON_TEST_JOBS)),$(PYTHON) dev/tools/python_tests.py \
 		--jobs $(PYTHON_TEST_JOBS) --start dev/tests --pattern '$(PYTHON_TEST_PATTERN)', \

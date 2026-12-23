@@ -18,10 +18,10 @@ env:
   HOMEBREW_NO_INSTALL_CLEANUP: "1"
 
 jobs:
-  engine-check:
-    name: Production, CPU runtime and native builds
+  build:
+    name: macOS build and tests
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
@@ -29,67 +29,30 @@ jobs:
         uses: ./.github/actions/metal-toolchain
         with:
           save: true
-      - name: Install Python 3.13
-        run: brew install python@3.13
-      - name: Run the source checks and build production and every native test and tool
-        run: make -j"$(sysctl -n hw.ncpu)" check-source check-native-build PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
-      - name: Run the CPU runtime checks
-        run: make check-native-cpu PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
-
-  # The app's tests share no build with the engine's; SwiftTerm, a package the
-  # app takes, compiles Metal shaders.
-  app-check:
-    name: Desktop app
-    runs-on: macos-26
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the Metal toolchain
-        uses: ./.github/actions/metal-toolchain
-      - name: Test the desktop app
-        run: make check-app
-
-  sanitizers:
-    name: Native sanitizers (${{ matrix.title }})
-    runs-on: macos-26
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        include:
-          - part: asan
-            title: AddressSanitizer
-          - part: tsan
-            title: ThreadSanitizer
-          - part: engine-sim-tsan
-            title: ThreadSanitizer, engine-sim
-          - part: cache-property-tsan
-            title: ThreadSanitizer, cache-property
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build and run the sanitizer tests
-        run: make -j"$(sysctl -n hw.ncpu)" test-sanitizers-${{ matrix.part }}
-
-  python-compatibility:
-    name: Python compatibility ${{ matrix.python-version }}
-    runs-on: macos-26
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        python-version: ["3.12", "3.13", "3.14"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
-      - name: Install the Metal toolchain
-        uses: ./.github/actions/metal-toolchain
       - name: Install Python and fish for the completion tests
-        run: brew install python@${{ matrix.python-version }} fish
-      # Use unittest discovery so the test modules share one interpreter and imports.
-      - name: Run the Python tests and source checks
+        run: brew install python@3.12 python@3.13 python@3.14 fish
+      - name: Check sources and build the engine, Metal shaders, native tests and tools
+        run: make -j"$(sysctl -n hw.ncpu)" check-source check-native-build PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
+      - name: CPU runtime tests
+        run: make check-native-cpu
+      - name: Desktop app build and tests
+        run: make check-app
+      - name: Python tests and lint (3.12, 3.13, 3.14)
         run: |
-          make -j"$(sysctl -n hw.ncpu)" check-python PYTHON_CANDIDATES="$(brew --prefix python@${{ matrix.python-version }})/bin/python${{ matrix.python-version }}"
-          actual=$(.venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
-          test "$actual" = "${{ matrix.python-version }}"
+          for version in 3.12 3.13 3.14; do
+            echo "::group::Python $version"
+            venv="$RUNNER_TEMP/venv-$version"
+            if [[ "$version" == 3.13 ]]; then venv=.venv; fi
+            make check-python VENV="$venv" PYTHON_CANDIDATES="$(brew --prefix python@$version)/bin/python$version"
+            actual=$("$venv/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+            test "$actual" = "$version"
+            echo "::endgroup::"
+          done
+      - name: AddressSanitizer and UndefinedBehaviorSanitizer
+        run: make -j"$(sysctl -n hw.ncpu)" test-sanitizers-asan
+      - name: ThreadSanitizer
+        run: make -j"$(sysctl -n hw.ncpu)" test-sanitizers-tsan
+      - name: ThreadSanitizer (engine simulation)
+        run: make -j"$(sysctl -n hw.ncpu)" test-sanitizers-engine-sim-tsan
+      - name: ThreadSanitizer (cache properties)
+        run: make -j"$(sysctl -n hw.ncpu)" test-sanitizers-cache-property-tsan
