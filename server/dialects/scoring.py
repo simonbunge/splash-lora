@@ -36,7 +36,9 @@ import hashlib
 import itertools
 import json
 import math
+import secrets
 import string
+import time
 import weakref
 from array import array
 from dataclasses import dataclass
@@ -51,7 +53,7 @@ from ..errors import (
     field_error,
     remaining_request_time,
 )
-from ..protocol import MAX_SCORE_TOKENS
+from ..protocol import AdapterCommandKind, MAX_SCORE_TOKENS
 from ..tokenization import tokenizable, unquoted
 
 LETTERS = "ABCDEFGHIJKLMNOP"
@@ -560,16 +562,47 @@ def post_systemone(exchange, body, deadline):
         deadline=deadline,
         disconnected=exchange.client_disconnected,
     )
-    for qid, spec, job in entries:
-        if job is None:
-            answers[qid] = deterministic_answer(spec)
-            continue
-        # One admitted job per HTTP request preserves the existing
-        # queue bound and lets later questions reuse the state prefix.
-        exchange.submit(job)
-        result = await_done(exchange, job)
-        input_tokens += result.prompt_tokens
-        answers[qid] = systemone_answer(spec, softmax(list(result.option_logits)))
+    jobs = [job for _, _, job in entries if job is not None]
+    lease = 0
+    try:
+        if (not getattr(exchange, "_adapter_lease", 0)
+                and len(jobs) > 1 and jobs[0].adapter not in ("", "base")):
+            # Choose the handle before sending Pin, so even a timed-out Pin
+            # can be followed by Release on the same ordered connection.
+            lease = secrets.randbits(64) or 1
+            remaining = remaining_request_time(deadline)
+            expiry = (min(0xFFFFFFFFFFFFFFFF, int((time.time() + remaining) * 1_000_000))
+                      if math.isfinite(remaining) else 0xFFFFFFFFFFFFFFFF)
+            result = exchange.app.backend.adapter_command(
+                AdapterCommandKind.PIN, jobs[0].adapter,
+                timeout=min(30.0, remaining), lease=lease,
+                expiry_unix_micros=expiry,
+            )
+            if "error" in result:
+                lease = 0
+                raise APIError(400, str(result["error"]))
+            for job in jobs:
+                job.adapter = ""
+                job.adapter_lease = lease
+        for qid, spec, job in entries:
+            if job is None:
+                answers[qid] = deterministic_answer(spec)
+                continue
+            # One admitted job per HTTP request preserves the existing
+            # queue bound and lets later questions reuse the state prefix.
+            exchange.submit(job)
+            result = await_done(exchange, job)
+            input_tokens += result.prompt_tokens
+            answers[qid] = systemone_answer(spec, softmax(list(result.option_logits)))
+    finally:
+        if lease:
+            try:
+                exchange.app.backend.adapter_command(
+                    AdapterCommandKind.RELEASE, timeout=5.0, lease=lease,
+                )
+            except (APIError, ConnectionResetError):
+                # The native lease expires independently if release fails.
+                pass
     exchange.send_json(
         200,
         {
@@ -634,6 +667,7 @@ def prepare_judgment(app, body, *, deadline, disconnected):
             "timeout",
             "priority",
             "cache_salt",
+            "lora_adapter",
         }
     )
     if unknown:
@@ -645,6 +679,7 @@ def prepare_judgment(app, body, *, deadline, disconnected):
         raise APIError(400, str(error)) from error
     priority = request_fields.priority(body)
     cache_salt = request_fields.cache_salt(body)
+    adapter = request_fields.lora_adapter(body)
     checkpoint = _preparation_checkpoint(deadline, disconnected)
     with app.preparation(deadline):
 
@@ -662,7 +697,7 @@ def prepare_judgment(app, body, *, deadline, disconnected):
             "judgment",
         )
         checkpoint()
-        job = app.score_job(tokens, slots, deadline, priority, cache_salt)
+        job = app.score_job(tokens, slots, deadline, priority, cache_salt, adapter)
     return job, digest(prompt)
 
 
@@ -687,6 +722,10 @@ def prepare_systemone(app, body, *, deadline, disconnected):
         cache_salt = request_fields.cache_salt(body)
     except APIError as error:
         details.append(field_error(["cache_salt"], error.message))
+    try:
+        adapter = request_fields.lora_adapter(body)
+    except APIError as error:
+        details.append(field_error(["lora_adapter"], error.message))
     if details:
         raise RequestValidationError(details)
     jobs = []
@@ -740,7 +779,9 @@ def prepare_systemone(app, body, *, deadline, disconnected):
                 (
                     qid,
                     spec,
-                    app.score_job(tokens, slot_ids, deadline, priority, cache_salt),
+                    app.score_job(
+                        tokens, slot_ids, deadline, priority, cache_salt, adapter
+                    ),
                 )
             )
     return jobs

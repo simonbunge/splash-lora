@@ -46,7 +46,7 @@ inline auto moe_tile_input_rows(uint live) {
 // moe_formats, every format for gguf-moe's reference). Without `column_tiles` every tile runs the staged tile
 // (moe_gguf.metal's kMoeColumnTiles). Each sum is its expert's scale of the projection (moe_expert_scale) times the
 // products'.
-template <ushort Rows, uint Shared, uint Projection, bool Chained = false, class Store,
+template <ushort Rows, uint Shared, uint Projection, bool Chained = false, bool FullPrecisionTail = false, class Store,
           class Formats = any_quant_format, class Input>
 inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *tiles,
                                  device const uint *tile_count, device uchar *sw0, device uchar *sw1,
@@ -86,6 +86,12 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
         s.format, x, s.w0, s.w1, s.meta, p.input_size, origin, my, tl, simd_group * 32 + simd_lane, simd_lane,
         0, steps, 0, acc, formats, moe_tile_input_rows<R, Chained>(tile.rows));
+    if constexpr (FullPrecisionTail) {
+      gguf_elements(acc, [&](uint row, uint column, float v) {
+        if (row < tile.rows) store(out + ulong(row) * p.output_size + origin + column, v * scale);
+      });
+      return;
+    }
     // A tile of R live rows stores its sums as they are. A partial tile parks
     // them as bf16 in the simdgroup's stage, which its walk no longer reads,
     // and each lane stores its column of the live rows. On the down pass of a

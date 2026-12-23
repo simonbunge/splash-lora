@@ -4,6 +4,7 @@
 #include "model/WeightSource.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -50,6 +51,8 @@ public:
   [[nodiscard]] const OqhProjection *oqh(std::string_view module) const noexcept;
   // The names of its tensors that start with prefix, in order.
   [[nodiscard]] std::vector<std::string> names(std::string_view prefix) const;
+  // Hashes the open shards using bounded reads; does not reopen their paths.
+  [[nodiscard]] std::string contentDigest(const std::function<void()> &checkCancelled = {}) const;
   void checkUnchanged() const;
 private:
   struct Impl;

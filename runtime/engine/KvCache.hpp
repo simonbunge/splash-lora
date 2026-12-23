@@ -33,13 +33,13 @@ struct BlockIdentity final {
 blockImageIdentity(uint64_t blockBegin, uint32_t blockTokens,
                    std::span<const ImageSpan> spans) noexcept;
 // A block's key beside its parent and tokens: its images' identity, which
-// the first block of a salted request's prompt folds its cache salt into,
-// so that the chains of different salts part at the root. A persistent tier
+// the first block folds its request salt and immutable adapter key into,
+// so different computations part at the root. A persistent tier
 // records it with each block, so a change to its values bumps
 // kPersistentCacheFormat; dev/tests/engine/kv_page_cache_test.cpp pins them.
 [[nodiscard]] BlockIdentity blockIdentity(uint64_t blockBegin, uint32_t blockTokens,
                                           std::span<const ImageSpan> spans,
-                                          CacheSalt salt) noexcept;
+                                          CacheSalt salt, AdapterCacheKey adapter = {}) noexcept;
 
 // Content-addressed target-KV blocks across two tiers. Matching walks the
 // chained full-page hashes from the root. A block holds its pool pages, a

@@ -10,6 +10,8 @@
 #include "model/KvBlockCache.hpp"
 #include "model/KvHistoryStream.hpp"
 #include "model/LookupProposals.hpp"
+#include "model/LoraAdapter.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/ModelPools.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
@@ -25,6 +27,7 @@
 #include "ops/AneFfn.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Lora.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
 #include "ops/RoPE.hpp"
@@ -373,6 +376,8 @@ struct Runtime::Impl {
     uint32_t stateLane = 0;
     bool resident = false;
     bool promptComplete = false;
+    RequestAdapter adapter{};
+    std::optional<uint32_t> adapterActivation;
     // Rebuild state from already-emitted tokens without sampling an initial
     // anchor, consuming RNG, or replaying output to the caller.
     bool replayingGeneration = false;
@@ -552,6 +557,49 @@ struct Runtime::Impl {
   // The arenas' buffers and the target's own scratch, which the engine gives
   // back with the weights while it holds no request (StepScratch).
   std::optional<StepScratch> scratch;
+  QwenLoraWorkspace loraWorkspace, startupLora;
+  MetalBuffer adapterDown, adapterSums;
+  ops::MoeScratch routedExtra;
+
+  void useRoutedScratch(ops::MoeScratch &moe) const {
+    for (const auto &field : ops::kMoeScratchFields)
+      if ((routedExtra.*field.buffer).sizeBytes() > (moe.*field.buffer).sizeBytes())
+        moe.*field.buffer = routedExtra.*field.buffer;
+  }
+  ops::LinearScratch savedHeadScratch, startupSavedHeadScratch;
+
+  static constexpr uint64_t kVerifyIndicesBytes = kLaneCount * SPLASH_TARGET_VERIFY_ROWS * sizeof(uint32_t);
+
+  [[nodiscard]] uint64_t loraWorkspaceBytes() const noexcept {
+    const auto bytes = [](const MetalBuffer &current, const MetalBuffer &startup) {
+      return current.allocatedBytes() + (current.sameView(startup) ? 0 : startup.allocatedBytes());
+    };
+    uint64_t routedBytes = 0;
+    for (const auto &field : ops::kMoeScratchFields) routedBytes += (routedExtra.*field.buffer).allocatedBytes();
+    return routedBytes + adapterDown.allocatedBytes() + adapterSums.allocatedBytes() +
+           bytes(loraWorkspace.input, startupLora.input) + bytes(loraWorkspace.verifyIndices, startupLora.verifyIndices) +
+           bytes(loraWorkspace.sharedGate, startupLora.sharedGate) +
+           bytes(loraWorkspace.sharedIntermediate, startupLora.sharedIntermediate) +
+           bytes(loraWorkspace.sharedOutput, startupLora.sharedOutput) +
+           bytes(loraWorkspace.routedScratch, startupLora.routedScratch) +
+           bytes(savedHeadScratch.savedHeadInput, startupSavedHeadScratch.savedHeadInput) +
+           bytes(savedHeadScratch.savedHeadOutput, startupSavedHeadScratch.savedHeadOutput) +
+           savedHeadScratch.input.allocatedBytes() + savedHeadScratch.sums.allocatedBytes() +
+           savedHeadScratch.partials.allocatedBytes() + savedHeadScratch.counters.allocatedBytes() +
+           savedHeadScratch.rotated.allocatedBytes();
+  }
+
+  void useLoraScratch(ops::LinearScratch &scratch) const {
+    if (adapterDown.sizeBytes() > scratch.loraDown.sizeBytes()) scratch.loraDown = adapterDown;
+    if (adapterSums.sizeBytes() > scratch.loraRows.sizeBytes()) scratch.loraRows = adapterSums;
+    scratch.savedHeadInput = savedHeadScratch.savedHeadInput;
+    scratch.savedHeadOutput = savedHeadScratch.savedHeadOutput;
+    if (savedHeadScratch.input.sizeBytes() > scratch.input.sizeBytes()) scratch.input = savedHeadScratch.input;
+    if (savedHeadScratch.sums.sizeBytes() > scratch.sums.sizeBytes()) scratch.sums = savedHeadScratch.sums;
+    if (savedHeadScratch.partials.sizeBytes() > scratch.partials.sizeBytes()) scratch.partials = savedHeadScratch.partials;
+    if (savedHeadScratch.counters.sizeBytes() > scratch.counters.sizeBytes()) scratch.counters = savedHeadScratch.counters;
+    if (savedHeadScratch.rotated.sizeBytes() > scratch.rotated.sizeBytes()) scratch.rotated = savedHeadScratch.rotated;
+  }
   // Each lane's page tables (LaneTables::pages), views of its PageTable.
   std::vector<std::vector<MetalBuffer>> laneTableViews;
   // Every state lane's penalty words, bound whole: a batch lane reads the row
@@ -865,6 +913,20 @@ struct Runtime::Impl {
       decodeArena->writeConstants();
       targetModel->writeScratchConstants();
     });
+    const auto lora = startupLoraWorkspace(geometry.target, geometry.startupAdapter, geometry.startupSavedHead);
+    const auto allocate = [&](uint64_t bytes, const char *name) {
+      return bytes ? backend.allocateBuffer(bytes, BufferStorage::Private, name) : MetalBuffer{};
+    };
+    loraWorkspace = {allocate(lora.inputs, "startup adapter inputs"),
+                     allocate(lora.indices, "startup adapter verify row map"),
+                     allocate(lora.sharedIntermediate, "startup shared expert gate"),
+                     allocate(lora.sharedIntermediate, "startup shared expert intermediate"),
+                     allocate(lora.sharedOutput, "startup shared expert output"),
+                     allocate(lora.routed, "startup routed adapter ranks")};
+    savedHeadScratch.savedHeadInput = allocate(lora.savedHeadInput, "startup saved vocabulary head input");
+    savedHeadScratch.savedHeadOutput = allocate(lora.savedHeadOutput, "startup saved vocabulary head output");
+    startupLora = loraWorkspace;
+    startupSavedHeadScratch = savedHeadScratch;
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
     for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
       const MetalBuffer tables = decodeArena->get(lane, DecodeTensor::PageTable);
@@ -1830,10 +1892,26 @@ struct Runtime::Impl {
   void encodeInitialSelections(CommandGraph &graph,
                                std::span<const InitialSelection> lanes,
                                uint32_t width) {
+    ops::LinearScratch scratch = decodeArena->linearScratch();
+    metal::InlineVector<ops::LinearLoraRows, kLaneCount> owners;
+    if (model.descriptor.lora ||
+        std::ranges::any_of(lanes, [](const auto &lane) { return lane.entry->adapter.has_value(); })) {
+      useLoraScratch(scratch);
+      std::array<ops::LinearLoraRows, kLaneCount> byLane{};
+      for (const auto &lane : lanes)
+        byLane[lane.lane] = targetModel->headOwner(adapterAt(*lane.entry, lane.entry->promptTokens - 1), 1);
+      for (uint32_t lane = 0; lane < width; ++lane) {
+        auto owner = byLane[lane];
+        owner.count = 1;
+        if (!owners.empty() && owners.back().update == owner.update && owners.back().savedHead == owner.savedHead &&
+            owners.back().tokenizerSize == owner.tokenizerSize)
+          ++owners.back().count;
+        else owners.push_back(std::move(owner));
+      }
+    }
     targetModel->addHeadBatch(graph, decodeArena->lanesRows(TargetTensor::Hidden0, decodeArena->lanes()),
-                             decodeArena->all(DecodeTensor::FinalHidden),
-                             decodeArena->all(DecodeTensor::Logits), width,
-                             decodeArena->linearScratch());
+                             decodeArena->all(DecodeTensor::FinalHidden), decodeArena->all(DecodeTensor::Logits),
+                             width, scratch, {owners.data(), owners.size()}, loraWorkspace.input);
     if (std::ranges::none_of(lanes, &InitialSelection::select))
       return;
     std::array<ops::SamplingPolicy, kLaneCount> policies{};
@@ -2059,8 +2137,16 @@ struct Runtime::Impl {
 
   // A request as the target reads it beyond a step's rows: its tokens, a
   // prefill's its prompt, and their RoPE positions.
-  QwenTargetRequest targetRequest(const Request &entry) const {
-    return {entry.tokens, [this, &entry](uint64_t logical) { return ropePosition(entry, logical); }};
+  RequestAdapter adapterAt(const Request &entry, uint64_t position) const {
+    if (entry.adapterActivation && position < *entry.adapterActivation) {
+      if (!model.descriptor.lora) return {};
+      return RequestAdapter(std::in_place, nullptr);
+    }
+    return entry.adapter && (*entry.adapter || model.descriptor.lora) ? entry.adapter : RequestAdapter{};
+  }
+
+  QwenTargetRequest targetRequest(const Request &entry, uint64_t position) const {
+    return {entry.tokens, [this, &entry](uint64_t logical) { return ropePosition(entry, logical); }, adapterAt(entry, position)};
   }
 
   // The states a sequence of `rows` rows captures inside them, in their
@@ -2087,7 +2173,7 @@ struct Runtime::Impl {
   // their tokens and RoPE positions, and the draft positions of the rows the
   // DFlash2 draft captures.
   std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items, std::span<Request *> entries,
-                                           bool begins) {
+                                           bool begins, ops::AneFfn *split) {
     std::vector<PrefillChunk> chunks(1);
     // A chunk holds kPrefillRows rows, and ends after the whole attention
     // tiles of a lane's rows that run past it (model::chunkPartRows, as
@@ -2097,7 +2183,7 @@ struct Runtime::Impl {
     // split's share of the FFN follows the command's rows too.
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    const uint32_t firstRows = aneFfn ? aneFfn->firstStepRows(rows) : kPrefillRows;
+    const uint32_t firstRows = split ? split->firstStepRows(rows) : kPrefillRows;
     // The rows the last chunk has left.
     uint32_t room = firstRows;
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
@@ -2114,7 +2200,7 @@ struct Runtime::Impl {
           room = kPrefillRows;
         }
         const uint32_t left = item.tokenCount - offset;
-        const uint32_t partRows = aneFfn ? std::min(room, left) : chunkPartRows(room, left);
+        const uint32_t partRows = split ? std::min(room, left) : chunkPartRows(room, left);
         room = partRows < left ? 0 : room - partRows;
         if (!partRows) continue;
         PrefillChunk &chunk = chunks.back();
@@ -2213,7 +2299,7 @@ struct Runtime::Impl {
     const std::vector<uint32_t> pages((context + kv::kPageTokens - 1) / kv::kPageTokens);
     const LaneTables tables = laneTables(entry.stateLane);
     const GdnParityBuffers &in = states.current(entry.stateLane), &out = states.next(entry.stateLane);
-    QwenTargetRequest request = targetRequest(entry);
+    QwenTargetRequest request = targetRequest(entry, entry.tokens.size());
     request.tokens = tokens;
     const QwenTargetPrefillSequence sequence{.rows = rows,
                                              .tokens = std::span(tokens).subspan(history),
@@ -2227,7 +2313,8 @@ struct Runtime::Impl {
                                              .recurrentOut = out.recurrentLayers,
                                              .auxiliaryIn = in.auxiliary,
                                              .auxiliaryOut = out.auxiliary};
-    const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), std::span(&sequence, 1), rows, nullptr};
+    const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), std::span(&sequence, 1), rows, nullptr,
+                                        loraWorkspace};
     // Never run: its ops add their plans' alternates too.
     CommandGraph graph;
     graph.prepareAlternates();
@@ -2248,7 +2335,7 @@ struct Runtime::Impl {
     const std::vector<uint32_t> pages((history + kDecodeRows + kv::kPageTokens - 1) / kv::kPageTokens);
     std::vector<ModelBatchItem> items(entries.size());
     for (uint32_t lane = 0; lane < entries.size(); ++lane) {
-      QwenTargetRequest request = targetRequest(*entries[lane]);
+      QwenTargetRequest request = targetRequest(*entries[lane], history);
       request.tokens = tokens;
       targetModel->prepareVerifyLane(lane, history, request, {});
       items[lane] = {.requestId = entries[lane]->id, .logicalPosition = history, .pageTable = pages};
@@ -2469,9 +2556,9 @@ struct Runtime::Impl {
   // captures writes the codes of its recurrent state too.
   std::vector<PrefillOutput> encodePrefillGraph(CommandGraph &graph, CommandGraph &encodes,
                                                 std::span<const ModelBatchItem> items, std::span<Request *> entries,
-                                                SpilledKvReads &reads, QwenPrefillLayers layers) {
+                                                SpilledKvReads &reads, QwenPrefillLayers layers, ops::AneFfn *split) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
-    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins);
+    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins, split);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's parts, (chunk, sequence) in order.
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> parts(lanes);
@@ -2531,6 +2618,14 @@ struct Runtime::Impl {
       const auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, c); };
       QwenTargetPrefillChunk &model = modelChunks.emplace_back();
       model.buffers = prefillBuffers(*prefillArena, c);
+      if (geometry.startupAdapter ||
+          std::ranges::any_of(chunk.sequences, [&](const auto &sequence) {
+            return adapterAt(*sequence.entry, sequence.part.logicalPosition).has_value();
+          })) {
+        useLoraScratch(model.buffers.linearScratch);
+        model.lora = loraWorkspace;
+        if (loraWorkspace.routedScratch) useRoutedScratch(model.buffers.moe);
+      }
       model.rows = chunk.rows;
       if (begins) {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
@@ -2542,8 +2637,6 @@ struct Runtime::Impl {
         const PrefillSequence &sequence = chunk.sequences[s];
         const ModelBatchItem &part = sequence.part;
         std::vector<QwenTargetImageRows> &imageRows = imageRuns.emplace_back();
-        if (begins)
-          imageRows = addImageRows(graph, encodes, *sequence.entry, part, model.buffers.hidden[0], sequence.rowBegin);
         const GdnParityBuffers &in = *from[sequence.lane], &out = *written[c][s];
         from[sequence.lane] = &out;
         QwenTargetPrefillSequence &destination = sequences[c].emplace_back();
@@ -2551,7 +2644,12 @@ struct Runtime::Impl {
         destination.rowBegin = sequence.rowBegin;
         destination.rows = part.tokenCount;
         destination.tokens = part.inputTokens;
-        destination.request = targetRequest(*sequence.entry);
+        destination.request = targetRequest(*sequence.entry, part.logicalPosition);
+        if (begins) {
+          targetModel->addSavedEmbedding(graph, p(PrefillTensor::InputTokens), model.buffers.hidden[0], chunk.rows,
+                                         destination.request.adapter, part.tokenCount, sequence.rowBegin);
+          imageRows = addImageRows(graph, encodes, *sequence.entry, part, model.buffers.hidden[0], sequence.rowBegin);
+        }
         destination.chunk = sequence.chunk;
         destination.pageTables = sequence.tables.pages;
         destination.indexTable = sequence.tables.index;
@@ -2581,7 +2679,7 @@ struct Runtime::Impl {
       model.sequences = sequences[c];
     }
     const std::vector<MetalBuffer> finalHidden =
-        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
+        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, split);
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
 
     std::vector<PrefillOutput> outputs(lanes);
@@ -2634,7 +2732,7 @@ struct Runtime::Impl {
     if (entry.tokens.size() != item.logicalPosition)
       throw std::logic_error("decode token history is not exact");
     static_cast<void>(synchronizedTables(entry, item));
-    targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry), path);
+    targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry, item.logicalPosition), path);
     // A cycle whose draft layers ran ahead (Runtime::decodeAsync) has its
     // draft's inputs from that tail, which may still read them.
     if (layers == DraftLayers::RanAhead)
@@ -3228,6 +3326,7 @@ struct Runtime::Impl {
       nextTapes[lane] = states.next(entry.stateLane).tape;
       paths[lane] = states.metadata(entry.stateLane).pendingPath;
       sequences[lane] = {.lane = lane,
+                         .request = targetRequest(entry, items[lane].logicalPosition),
                          .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
                          .pageTables = tables.pages,
                          .indexTable = tables.index,
@@ -3241,7 +3340,15 @@ struct Runtime::Impl {
     decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
     decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
     decode.logits = decodeArena->all(DecodeTensor::Logits);
-    const QwenTargetPrefillChunk chunk{buffers, sequences, step.rows, &decode};
+    decode.inputTokens = decodeArena->batchSlice(DecodeTensor::InputTokens, lanes);
+    const bool adapterWorkspace = geometry.startupAdapter ||
+        std::ranges::any_of(entries, [](const Request *entry) { return entry->adapter.has_value(); });
+    if (adapterWorkspace) {
+      useLoraScratch(buffers.linearScratch);
+      if (loraWorkspace.routedScratch) useRoutedScratch(buffers.moe);
+    }
+    const QwenTargetPrefillChunk chunk{buffers, sequences, step.rows, &decode,
+                                      adapterWorkspace ? loraWorkspace : QwenLoraWorkspace{}};
     static_cast<void>(
         targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads, {0, geometry.target.layers}, nullptr));
   }
@@ -3941,6 +4048,185 @@ Runtime::~Runtime() = default;
 
 void Runtime::checkHealth() { impl_->backend.checkHealth(); }
 
+std::shared_ptr<const PreparedLoraAdapter>
+Runtime::prepareRequestAdapter(const std::filesystem::path &path, const metal::AllocationAdmission &admit,
+                                const AdapterReuse &reuse, bool baseResident, const AdapterOwner &owner) {
+  const auto layout = checkRequestAdapter(impl_->model.descriptor, path, impl_->model.targetBaseFingerprint);
+  const SafetensorsCheckpoint checkpoint(path);
+  auto source = loraAdapterSourceFingerprint(checkpoint, layout, owner.checkCancelled);
+  if (reuse)
+    if (auto existing = reuse(source)) return existing;
+  if (!baseResident && layout.useDora)
+    throw std::invalid_argument("DoRA registration requires resident base weights; send a request to restore them first");
+  LoraPackingDevice device{
+      .allocate = [&](uint64_t bytes, const char *label) {
+        MetalBuffer storage;
+        owner.run([&] {
+          if (const auto admission = admit(bytes, [&] {
+                storage = impl_->backend.allocateBuffer(bytes, BufferStorage::Shared, label);
+              }); !admission)
+            throw metal::MetalAllocationError("adapter weights exceed available memory", admission.failure);
+        }, true);
+        return storage;
+      },
+      .finishDora = [&](CommandGraph graph) {
+        CommandTicket ticket;
+        const auto settle = [&] { static_cast<void>(ticket.wait()); };
+        owner.gpu([&] { ticket = impl_->backend.submitCommandAsync(graph.command(), owner.notify); },
+                  [&] { return ticket.ready(); }, settle);
+      }};
+  std::shared_ptr<const PreparedLoraAdapter> version;
+  uint32_t sharedWidth = 0;
+  std::visit([&](auto &weights) {
+    using Weights = std::remove_cvref_t<decltype(weights)>;
+    if constexpr (std::is_same_v<Weights, Qwen3_8Weights> || std::is_same_v<Weights, Qwen3_6MoeWeights> ||
+                  std::is_same_v<Weights, Qwen4ExpWeights> || std::is_same_v<Weights, MuseGlimmerWeights>) {
+      auto layers = loraLayerTargetsFor(weights);
+      LoraGdnHeads heads;
+      if constexpr (requires { weights.layout.gdnKeyHeads; })
+        heads = {weights.layout.gdnKeyHeads, weights.layout.gdnValueHeads, weights.layout.gdnHeadDimension};
+      const bool sharedExpert = loraSharedExpert(weights.layout);
+      device.baseEmbedding = &weights.tokenEmbedding;
+      device.embeddingElement = weights.layout.residualElement();
+      version = std::make_shared<PreparedLoraAdapter>(
+          prepareLoraAdapter(device, layers, weights.logitsProjection, checkpoint, layout, sharedExpert,
+                             heads, std::move(source), loraHeadBiasScale(weights.layout)));
+      if (version->affectsSharedExpert())
+        for (const auto &layer : layers)
+          if (layer.moe) sharedWidth = std::max(sharedWidth, layer.moe->up.shared.outputSize);
+    } else {
+      throw std::invalid_argument("the running model does not support native LoRA registration");
+    }
+  }, const_cast<LoadedModel &>(impl_->model).target); // The loader reads projection geometry, not base storage.
+  owner.run([&] {
+    if (auto commit = reserveAdapterWorkspace(version.get(), sharedWidth, admit))
+      owner.stage(std::move(commit));
+  }, true);
+  return version;
+}
+
+std::unique_ptr<AdapterOwner::Commit>
+Runtime::reserveAdapterWorkspace(const PreparedLoraAdapter *version, uint32_t sharedWidth,
+                                 const metal::AllocationAdmission &admit) {
+  constexpr uint64_t rows = ExecutionLimits::prefillTokenBudget;
+  const uint64_t weightsScratch = ops::lora::rowsBytes(rows, version->rankWidth());
+  const uint64_t sumsScratch = rows * version->sumWidth() * sizeof(float);
+  const uint64_t inputScratch = rows * version->inputWidth() * sizeof(uint16_t);
+  const uint64_t sharedRows = rows * sharedWidth * sizeof(uint16_t);
+  const auto &target = impl_->geometry.target;
+  const uint64_t sharedOutput = sharedWidth && !target.hyperConnected() ? rows * target.hiddenSize * sizeof(uint16_t) : 0;
+  const uint64_t routedRanks = version->routedRank() ?
+      ops::routedLoraScratchBytes(target.moeShape(), rows, version->routedRank()) : 0;
+  const auto needs = [](const MetalBuffer &buffer, uint64_t size) { return buffer.sizeBytes() < size ? size : 0; };
+  const uint64_t down = needs(impl_->adapterDown, weightsScratch), sums = needs(impl_->adapterSums, sumsScratch),
+                 input = needs(impl_->loraWorkspace.input, inputScratch),
+                 map = needs(impl_->loraWorkspace.verifyIndices, Impl::kVerifyIndicesBytes),
+                 shared = needs(impl_->loraWorkspace.sharedGate, sharedRows),
+                 output = needs(impl_->loraWorkspace.sharedOutput, sharedOutput),
+                 routed = needs(impl_->loraWorkspace.routedScratch, routedRanks);
+  // The routed passes may use a different tile from the base plan. Admit
+  // only the missing buffers, shared between prefill and decode as for ranks.
+  ops::MoeWorkspace extra{};
+  uint64_t routedGrowth = 0;
+  if (version->routedRank() && !target.routedLoraRank) {
+    const auto account = [&](const TargetArena &arena, uint32_t count, ops::StepKind step) {
+      const auto base = arena.moeScratch(0);
+      const auto adapted = impl_->operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, count, step, true);
+      for (const auto &field : ops::kMoeScratchFields)
+        if ((base.*field.buffer).sizeBytes() < adapted.*field.bytes)
+          extra.*field.bytes = std::max(extra.*field.bytes, adapted.*field.bytes);
+    };
+    account(impl_->prefillArena->target(), rows, ops::StepKind::Prefill);
+    account(impl_->decodeArena->target(), target.stepRows(), ops::StepKind::Decode);
+    for (const auto &field : ops::kMoeScratchFields) {
+      extra.*field.bytes = needs(impl_->routedExtra.*field.buffer, extra.*field.bytes);
+      routedGrowth += extra.*field.bytes;
+    }
+  }
+  const auto saved = startupLoraWorkspace(target, false, version->savedHead() != nullptr);
+  using ScratchField = MetalBuffer ops::LinearScratch::*;
+  const auto baseScratch = impl_->decodeArena->linearScratch();
+  const auto headPlan = version->savedHead()
+      ? impl_->operators.decodeLinear().scratchSize(version->savedHead()->shape(), target.stepRows())
+      : ops::LinearScratchSize{};
+  const std::array<std::tuple<ScratchField, uint64_t, BufferStorage, const char *>, 7> headBuffers{{
+      {&ops::LinearScratch::rotated, version->rotationBytes(), BufferStorage::Private, "adapter rotated rows"},
+      {&ops::LinearScratch::savedHeadInput, saved.savedHeadInput, BufferStorage::Private, "saved head input"},
+      {&ops::LinearScratch::savedHeadOutput, saved.savedHeadOutput, BufferStorage::Private, "saved head output"},
+      {&ops::LinearScratch::input, headPlan.input, BufferStorage::Private, "saved head input table"},
+      {&ops::LinearScratch::sums, headPlan.sums, BufferStorage::Private, "saved head sums"},
+      {&ops::LinearScratch::partials, headPlan.partials, BufferStorage::Private, "saved head partials"},
+      {&ops::LinearScratch::counters, headPlan.counters, BufferStorage::Shared, "saved head counters"},
+  }};
+  uint64_t headGrowth = 0;
+  for (const auto &[field, bytes, storage, label] : headBuffers)
+    if ((baseScratch.*field).sizeBytes() < bytes)
+      headGrowth += needs(impl_->savedHeadScratch.*field, bytes);
+  if (const uint64_t grow = down + sums + input + map + 2 * shared + output + routed + routedGrowth + headGrowth) {
+    struct WorkspaceCommit final : AdapterOwner::Commit {
+      Impl *impl;
+      MetalBuffer down, sums, input, map, sharedGate, sharedIntermediate, sharedResult, routedScratch;
+      ops::MoeScratch routed;
+      ops::LinearScratch head;
+
+      explicit WorkspaceCommit(Impl *value) : impl(value) {}
+      void apply() noexcept override {
+        constexpr ScratchField fields[] = {
+            &ops::LinearScratch::rotated, &ops::LinearScratch::savedHeadInput,
+            &ops::LinearScratch::savedHeadOutput, &ops::LinearScratch::input,
+            &ops::LinearScratch::sums, &ops::LinearScratch::partials, &ops::LinearScratch::counters};
+        for (const auto field : fields)
+          if (head.*field) impl->savedHeadScratch.*field = std::move(head.*field);
+        for (const auto &field : ops::kMoeScratchFields)
+          if (routed.*field.buffer) impl->routedExtra.*field.buffer = std::move(routed.*field.buffer);
+        if (down) impl->adapterDown = std::move(down);
+        if (sums) impl->adapterSums = std::move(sums);
+        if (input) impl->loraWorkspace.input = std::move(input);
+        if (map) impl->loraWorkspace.verifyIndices = std::move(map);
+        if (sharedResult) impl->loraWorkspace.sharedOutput = std::move(sharedResult);
+        if (routedScratch) impl->loraWorkspace.routedScratch = std::move(routedScratch);
+        if (sharedGate) {
+          impl->loraWorkspace.sharedGate = std::move(sharedGate);
+          impl->loraWorkspace.sharedIntermediate = std::move(sharedIntermediate);
+        }
+      }
+    };
+    auto pending = std::make_unique<WorkspaceCommit>(impl_.get());
+    const auto admitted = admit(grow, [&] {
+      const auto buffer = [&](uint64_t bytes, const char *name) {
+        return bytes ? impl_->backend.allocateBuffer(bytes, BufferStorage::Private, name) : MetalBuffer{};
+      };
+      pending->down = buffer(down, "adapter rank rows");
+      pending->sums = buffer(sums, "adapter projection sums");
+      pending->input = buffer(input, "adapter gathered inputs");
+      pending->map = buffer(map, "adapter verify row map");
+      pending->sharedGate = buffer(shared, "adapter shared expert gate");
+      pending->sharedIntermediate = buffer(shared, "adapter shared expert intermediate");
+      pending->sharedResult = buffer(output, "adapter shared expert output");
+      pending->routedScratch = buffer(routed, "adapter routed expert ranks");
+      for (const auto &field : ops::kMoeScratchFields)
+        if (extra.*field.bytes) pending->routed.*field.buffer = buffer(extra.*field.bytes, field.name);
+      for (const auto &[field, bytes, storage, label] : headBuffers) {
+        if ((baseScratch.*field).sizeBytes() >= bytes || !needs(impl_->savedHeadScratch.*field, bytes)) continue;
+        auto &view = pending->head.*field;
+        view = impl_->backend.allocateBuffer(bytes, storage, label);
+        if (storage == BufferStorage::Shared) std::memset(view.contents(), 0, bytes);
+      }
+    });
+    if (!admitted) throw metal::MetalAllocationError("adapter workspace exceeds available memory", admitted.failure);
+    return pending;
+  }
+  return {};
+}
+
+void Runtime::releaseAdapterWorkspace() noexcept {
+  impl_->loraWorkspace = impl_->startupLora;
+  impl_->adapterDown = {};
+  impl_->adapterSums = {};
+  impl_->routedExtra = {};
+  impl_->savedHeadScratch = impl_->startupSavedHeadScratch;
+}
+
 void Runtime::beginColdRequest(const ModelRequest &request,
                                uint32_t stateLane) {
   if (const StateAdmission admission = beginAt(request, stateLane); !admission.granted()) {
@@ -3993,6 +4279,8 @@ StateAdmission Runtime::resume(const ModelRequest &request) {
   if (request.prompt.size() < entry.promptTokens) {
     throw std::invalid_argument("recomputed history cannot shorten the prompt");
   }
+  if (request.adapter != entry.adapter || request.adapterActivation != entry.adapterActivation)
+    throw std::invalid_argument("resuming a request cannot change its LoRA adapter");
   if (request.maxNewTokens < entry.generatedTokens) {
     throw std::invalid_argument("a resumed request's output limit is below its output");
   }
@@ -4028,6 +4316,8 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.tokens.assign(request.prompt.begin(), request.prompt.end());
   entry.maxNewTokens = request.maxNewTokens;
   entry.sampling = request.sampling;
+  entry.adapter = request.adapter;
+  entry.adapterActivation = request.adapterActivation;
   entry.constraint = request.constraint;
   entry.flags = request.flags;
   entry.thinking = startThinking(request.thinkingBudget, request.flags, request.prompt);
@@ -4152,16 +4442,22 @@ Runtime::prefillAsync(const BatchPlan &plan,
   for (uint32_t lane = 0; begins && lane < items.size(); ++lane)
     impl_->request(items[lane].requestId).unreadableBlocks.clear();
   CommandGraph graph = impl_->newGraph(Impl::GraphSite::Prefill);
-  if (impl_->aneFfn) {
+  auto *split = impl_->aneFfn;
+  if (split && std::ranges::any_of(items, [&](const auto &item) {
+        const auto &adapter = impl_->request(item.requestId).adapter;
+        return adapter && *adapter && (*adapter)->affectsDenseFfn();
+      }))
+    split = nullptr;
+  if (split) {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       draws[lane] = impl_->request(items[lane].requestId).rngCounter;
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
+    split->begin(split->steps(rows));
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
-  auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
+  auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers, split);
   impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   // A state captured inside the command starts from the lane's context
   // window as the command finds it, whose older rows the command's own rows
@@ -4175,7 +4471,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   // has waited for every run of the command.
   std::vector<ModelBatchItem> copiedItems(items.begin(), items.end());
   Impl *impl = impl_.get();
-  auto finish = [impl, entries, outputs, draws, reads, layers, ends,
+  auto finish = [impl, entries, outputs, draws, reads, layers, ends, split,
                  items = std::move(copiedItems)](CommandTiming &timing) mutable {
     // A chunk whose Neural Engine work failed holds no usable outputs, and
     // the split has stopped: the GPU runs the chunk again alone, which
@@ -4196,14 +4492,14 @@ Runtime::prefillAsync(const BatchPlan &plan,
     // the first run could not read. The first ticket was released before
     // this completion runs (DeferredMetalTicket::wait), so the backend takes
     // the rerun's command, whose time counts in the chunk's.
-    if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
+    if (split && !split->finish(timing)) {
       for (uint32_t lane = 0; lane < items.size(); ++lane)
         entries[lane]->rngCounter = draws[lane];
       reads->end();
       CommandGraph again, encodes;
       // A GPU-only rerun can partition the rows differently. Its final
       // row and capture spans replace the split's along with the values.
-      outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers);
+      outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers, nullptr);
       const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
       timing.gpuSeconds += rerun.gpuSeconds;
       timing.wallSeconds += rerun.wallSeconds;
@@ -4383,9 +4679,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
     return results;
   };
   const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)),
-                       completion](const CommandTiming &) {
-    return impl->aneFfn ? impl->aneFfn->commit(*graph, completion)
-                        : impl->backend.submitCommandAsync(graph->command(), completion);
+                       completion, split](const CommandTiming &) {
+    return split ? split->commit(*graph, completion)
+                 : impl->backend.submitCommandAsync(graph->command(), completion);
   };
   std::array<PrefillLane, kLaneCount> lanes{};
   for (uint32_t lane = 0; lane < items.size(); ++lane)
@@ -4716,6 +5012,15 @@ CommandLimits Runtime::commandLimits() const noexcept {
   if (impl_->aneFfn && !impl_->aneFfn->splits(limits.minimumUnitRows))
     limits.minimumUnitRows = 1;
   return limits;
+}
+
+const void *Runtime::routedPrefillAdapter(const RequestAdapter &adapter) const noexcept {
+  const auto &target = impl_->geometry.target;
+  if (target.ffnKind != QwenFfnKind::SparseMoe || !target.moeShape().int8Experts)
+    return nullptr;
+  if (adapter)
+    return *adapter && (*adapter)->routedRank() ? adapter->get() : nullptr;
+  return target.routedLoraRank ? this : nullptr;
 }
 
 CommandWork Runtime::prefillWork(std::span<const PrefillLane> lanes, uint32_t first, uint32_t passesLeft) const {
@@ -5417,7 +5722,7 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
 
 ModelMemoryActual Runtime::actualRuntimeMemory() const {
   const QwenTargetScratchBytes target = impl_->targetModel->allocatedScratchBytes();
-  return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->bytes() + target.prefill,
+  return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->bytes() + target.prefill + impl_->loraWorkspaceBytes(),
           impl_->decodeArena->bytes() + target.decode, impl_->states.stagingBytes()};
 }
 

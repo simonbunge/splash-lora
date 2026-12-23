@@ -70,6 +70,7 @@ struct RuntimeGeometry final {
   uint32_t prefillChunks = 1, prefillChunkRows = kPrefillRows;
   // Whether the target's experts stream from the SSD.
   bool streamedExperts = false;
+  bool startupAdapter = false, startupSavedHead = false;
   // The bytes in a streamed table's row, zero where no table streams.
   uint64_t tableRowBytes = 0;
   // The target's layout, whose family sizes what its own operators take
@@ -124,6 +125,8 @@ struct RuntimeGeometry final {
     target.lanes = lanes;
     target.shardedSelection = shardedSelection;
     result.draft = draft;
+    result.startupAdapter = descriptor.lora.has_value();
+    result.startupSavedHead = descriptor.lora && descriptor.lora->savesHead();
     result.target = std::move(target);
     result.target.kvLayout = descriptor.targetKvLayout;
     result.target.kvLayout.format = kvFormat;
@@ -613,7 +616,16 @@ struct PrefillArenaLayout final {
 };
 [[nodiscard]] PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry,
                                                     const ops::ExecutionPlans &operators);
-// The arena's and the target's own prefill scratch (qwenTargetScratchBytes).
+struct StartupLoraWorkspace final {
+  uint64_t inputs = 0, indices = 0, sharedIntermediate = 0, sharedOutput = 0, routed = 0;
+  uint64_t savedHeadInput = 0, savedHeadOutput = 0;
+  [[nodiscard]] uint64_t bytes() const noexcept {
+    return inputs + indices + 2 * sharedIntermediate + sharedOutput + routed + savedHeadInput + savedHeadOutput;
+  }
+};
+[[nodiscard]] StartupLoraWorkspace startupLoraWorkspace(const QwenTargetGeometry &target, bool startupAdapter = false,
+                                                        bool savedHead = false);
+// The arena's and the target's own prefill scratch, including startup LoRA.
 [[nodiscard]] uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                                            const ops::ExecutionPlans &operators);
 

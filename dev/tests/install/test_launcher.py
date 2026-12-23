@@ -655,9 +655,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
-        # model, those it sets itself and the effort of every request.
-        # Check the app's table (LaunchOption.all, docs/package.md) both ways.
-        # A removed flag would fail every start, and a new one would never show.
+        # model, those it sets itself and CLI-only adapter management and
+        # reasoning effort. Check the app's table both ways.
         # It lists the M1/M2 options too, which serve and the app both hide on
         # other Macs (LaunchOption.options), so the help is that of an M1/M2 on
         # every Mac.
@@ -677,6 +676,7 @@ class LauncherTests(unittest.TestCase):
             "--draft-revision",
             "--mmproj",
             "--lora",
+            "--lora-root",
             "--chat-template-file",
             "--reasoning-effort",
         }

@@ -6,6 +6,7 @@
 #include "metal/abi/Trellis.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
+#include "ops/RoutedLora.hpp"
 #include "ops/ShortConvolution.hpp"
 
 #include <algorithm>
@@ -261,6 +262,8 @@ class MoeExpertStream;
 struct BlockMoeWeights final {
   QuantizedSegment router;           // [experts][hidden]
   QuantizedSegment sharedScalarGate; // [1][hidden]
+  Projection routerProjection;
+  Projection sharedScalarGateProjection;
   BlockExpertProjection gate;
   BlockExpertProjection up;
   BlockExpertProjection down;
@@ -273,11 +276,21 @@ struct BlockMoeWeights final {
   ExpertChunks chunks = {};
   // A biased selection's bias (MoeShape::selectionBias), F32 [experts].
   metal::MetalBuffer selectionBias = {};
-  // Views of the shared expert for a layer whose adapter updates it.
+  // These views share the expert's buffers across requests and decode steps.
+  void prepareSharedViews() {
+    if (sharedGateProjection.outputSize) return;
+    const auto view = [](const QuantizedSegment &s) {
+      return Projection(s.outputSize, s.inputSize, BlockWeights{{s}});
+    };
+    sharedGateProjection = view(gate.shared);
+    sharedUpProjection = view(up.shared);
+    sharedDownProjection = view(down.shared);
+  }
   Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
   // Both halves of an oQh gate_up_proj share the input transform.
   bool fusedTrellisGateUp = false;
+  RoutedLoraLayer routedLora{};
 };
 // The one chunk of a block whose routed segments hold all its `slots`
 // experts, slot e expert e: its floor chunk, of floorSlots = chunkSlots =
@@ -529,6 +542,14 @@ private:
   MoeWorkspace workspace_;
 };
 
+// Scratch for three rank products per grouped routed row.
+[[nodiscard]] constexpr uint64_t routedLoraScratchBytes(MoeShape shape, uint32_t rows,
+                                                        uint32_t maxRank) noexcept {
+  const uint64_t grouped = uint64_t{rows} * shape.routesPerToken();
+  const uint64_t narrow = uint64_t{std::min(rows, uint32_t{MOE_NARROW_ROWS})} * shape.routesPerToken();
+  return (narrow + 63) * shape.hiddenSize * sizeof(uint16_t) + 3 * grouped * maxRank * sizeof(float);
+}
+
 struct MoeBuffers final {
   metal::MetalBuffer input;
   metal::MetalBuffer residual;
@@ -543,6 +564,10 @@ struct MoeBuffers final {
   // every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // The caller will replace every shared output before combining.
+  bool replaceShared = false;
+  std::array<RoutedLoraOwner, SPLASH_MAXIMUM_BATCH_WIDTH> routedLoraOwners{};
+  metal::MetalBuffer routedLoraScratch{};
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):
@@ -576,7 +601,9 @@ struct MoE final {
   // A single prompt whose last row alone is read can omit whole experts
   // that row did not select. Its routing still counts all rows.
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
-                         const BlockMoeWeights &weights, const MoePlan &plan, bool lastOnly = false);
+                         const BlockMoeWeights &weights, const MoePlan &plan, bool lastOnly = false,
+                         std::span<const LinearLoraRows> routerOwners = {},
+                         std::span<const LinearLoraRows> scalarOwners = {});
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);
   // Separate steps for callers that supply a computed expert result before combining.
@@ -609,7 +636,9 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatPlan routerPlan);
+                        MoeShape shape, FloatPlan routerPlan,
+                        std::span<const LinearLoraRows> routerOwners = {},
+                        std::span<const LinearLoraRows> scalarOwners = {});
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s

@@ -18,8 +18,11 @@ template <GgufEpilogue Ep, class Out>
 kernel void lora_tile_mma(device const float *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
                           device const bfloat *b0 [[buffer(2)]], device const bfloat *b1 [[buffer(3)]],
                           device const bfloat *b2 [[buffer(4)]], device const bfloat *aux [[buffer(5)]],
-                          device Out *y [[buffer(6)]], constant LoraTileParams &p [[buffer(7)]],
-                          uint2 tile [[threadgroup_position_in_grid]],
+                          device Out *y [[buffer(6)]], device const uint *indices [[buffer(7)]],
+                          device const float *bias0 [[buffer(8)]], device const float *bias1 [[buffer(9)]],
+                          device const float *bias2 [[buffer(10)]], device const float *ratio0 [[buffer(11)]],
+                          device const float *ratio1 [[buffer(12)]], device const float *ratio2 [[buffer(13)]],
+                          constant LoraTileParams &p [[buffer(14)]], uint2 tile [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
   // The threadgroup's segment s, its tile within it and the segment's first column.
   uint s = 0, local = tile.x, column = p.column;
@@ -65,13 +68,20 @@ kernel void lora_tile_mma(device const float *sums [[buffer(0)]], device const b
       for (uint e = 0; e < 2; ++e) {
         const uint row = row0 + 8 * j + e, c = column0 + 8 * i;
         if (row >= p.rows || c >= p.cols[s]) continue;
-        const ulong at = ulong(row) * p.row_stride + column + c;
-        y[at] = gguf_epilogue<Ep, Out>(sums[at] + acc[i][j][e], aux, at);
+        const uint physical_row = lora_output_row(p, indices, row);
+        if (physical_row >= p.physical_rows) continue;
+        const ulong at = ulong(physical_row) * p.row_stride + column + c;
+        float value = sums[at] + acc[i][j][e];
+        if (p.ratio_flags & (1u << s)) value *= (s == 0 ? ratio0 : s == 1 ? ratio1 : ratio2)[c];
+        if (p.bias_flags & (1u << s)) value += (s == 0 ? bias0 : s == 1 ? bias1 : bias2)[c];
+        y[at] = gguf_epilogue<Ep, Out>(value, aux, at);
       }
 }
 template <class Out>
 using LoraTileMmaKernel = void(device const float *, device const bfloat *, device const bfloat *,
                                device const bfloat *, device const bfloat *, device const bfloat *, device Out *,
+                               device const uint *, device const float *, device const float *, device const float *,
+                               device const float *, device const float *, device const float *,
                                constant LoraTileParams &, uint2, uint);
 template [[host_name("lora_tile_mma_a")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpNone, bfloat>;
 template [[host_name("lora_tile_mma_a_f32")]] kernel LoraTileMmaKernel<float> lora_tile_mma<EpNone, float>;

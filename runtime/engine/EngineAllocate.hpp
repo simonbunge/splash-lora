@@ -25,7 +25,7 @@ struct StateBuffers final {
 
 // What the request's KV blocks are cached under beside its tokens.
 inline PromptIdentity promptIdentity(const EngineRequest &request) noexcept {
-  return {request.images, request.cacheSalt};
+  return {request.images, request.cacheSalt, request.adapterCacheKey};
 }
 
 // A refusal for memory, which what the ledger frees or the host's recovery

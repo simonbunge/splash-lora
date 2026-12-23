@@ -1,17 +1,20 @@
 #include "model/QwenTarget.hpp"
 
 #include "model/Flint.hpp"
+#include "model/LoraAdapter.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/LogitFinish.hpp"
+#include "ops/Lora.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -42,6 +45,8 @@ void requirePrefillStates(const QwenTargetGeometry &geometry, const QwenTargetPr
 void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moeBlocks,
                                 const ops::Projection &logits) {
   moeRouterFormat = ops::moeRouterFormat(moeBlocks);
+  for (const auto *block : moeBlocks)
+    routedLoraRank = std::max(routedLoraRank, block->routedLora.maxRank);
   moeInt8Experts = ops::moeInt8Experts(moeBlockShape(), moeBlocks);
   moeGridLookupExperts = ops::moeGridLookupExperts(moeBlocks);
   // A single workspace serves every layer. Ordinary experts use their own
@@ -130,6 +135,48 @@ void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                       rows, geometry_.residualElement());
 }
 
+ops::LinearLoraRows QwenTarget::headOwner(const RequestAdapter &adapter, uint32_t count) const {
+  const auto &base = vocabularyProjection();
+  const auto *update = !adapter ? (base.lora ? &base.lora : nullptr)
+                                : (*adapter ? (*adapter)->find(0, LoraProjection::Head) : nullptr);
+  const auto *saved = !adapter ? (weightsBase_.startupSavedHead ? &*weightsBase_.startupSavedHead : nullptr)
+                               : (*adapter ? (*adapter)->savedHead() : nullptr);
+  const uint32_t tokens = !adapter ? weightsBase_.startupTokenizerSize : (*adapter ? (*adapter)->tokenizerSize() : 0);
+  return {count, update, {}, 0, saved, nullptr, tokens};
+}
+
+const ops::QuantizedSegment *QwenTarget::savedEmbedding(const RequestAdapter &adapter) const {
+  return !adapter ? (weightsBase_.startupSavedEmbedding ? &*weightsBase_.startupSavedEmbedding : nullptr)
+                  : (*adapter ? (*adapter)->savedEmbedding() : nullptr);
+}
+
+void QwenTarget::addSavedEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
+                                  uint32_t rows, const RequestAdapter &adapter, uint32_t count,
+                                  uint32_t first, metal::MetalBuffer indices, uint32_t indexBase) const {
+  if (const auto *table = savedEmbedding(adapter)) {
+    const ops::EmbeddingWeights embedding(table->outputSize, table->inputSize,
+                                           ops::StoredRows(table->plane0, table->formatId));
+    ops::Embedding::addOwned(graph, tokens, embedding, hidden, rows, count, first, indices, indexBase,
+                             geometry_.residualElement());
+  }
+  const auto *update = !adapter ? (weightsBase_.startupEmbeddingLora ? &*weightsBase_.startupEmbeddingLora : nullptr)
+                                : (*adapter ? (*adapter)->embeddingLora() : nullptr);
+  if (!count) return;
+  const uint32_t width = weightsBase_.tokenEmbedding.inputSize;
+  const uint32_t vocab = weightsBase_.tokenEmbedding.outputSize;
+  const auto *replacement = !adapter
+      ? (weightsBase_.startupEmbeddingTokens ? &*weightsBase_.startupEmbeddingTokens : nullptr)
+      : (*adapter ? (*adapter)->embeddingTokens() : nullptr);
+  if (replacement)
+    ops::Embedding::addTokenRowsOwned(graph, tokens, replacement->tokenIds, replacement->rows, hidden, rows, width,
+                                      replacement->count, count, first, indices, indexBase, geometry_.residualElement(),
+                                      replacement->formatId);
+  if (update)
+    ops::Embedding::addLoraOwned(graph, tokens, update->tokenRows, update->hiddenColumns, update->magnitudes,
+                                 hidden, rows, vocab, width, update->rank, count, first, indices, indexBase,
+                                 geometry_.residualElement());
+}
+
 void QwenTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
                                    uint32_t rows) const {
   ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden), rows);
@@ -180,7 +227,13 @@ ops::AneFfn *QwenTarget::splitOf(std::span<const QwenTargetPrefillChunk> chunks,
                                  ops::AneFfn *aneFfn) const {
   uint32_t rows = 0;
   for (const QwenTargetPrefillChunk &chunk : chunks) rows += chunk.rows;
-  if (!aneFfn || !aneFfn->splits(rows)) return nullptr;
+  if (!aneFfn || !aneFfn->splits(rows) ||
+      std::ranges::any_of(chunks, [](const auto &chunk) {
+        return std::ranges::any_of(chunk.sequences, [](const auto &sequence) {
+          const auto &adapter = sequence.request.adapter;
+          return adapter && *adapter && (*adapter)->affectsDenseFfn();
+        });
+      })) return nullptr;
   const uint32_t first = aneFfn->firstStepRows(rows);
   if (layers.first || layers.end != geometry_.layers || chunks.front().rows != first ||
       chunks.size() != (first < rows ? 2u : 1u))
@@ -226,7 +279,82 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
     step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, chunk.rows,
                               chunk.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
   step.aneFfn = aneFfn;
+  step.lora = chunk.lora;
+  step.selectsAdapter = std::ranges::any_of(step.sequences, [](const auto &s) { return s.request.adapter.has_value(); });
+  if (step.decode && step.selectsAdapter) {
+    std::array<uint64_t, ExecutionLimits::maximumBatchWidth> masks{};
+    for (uint32_t lane = 0; lane < step.sequences.size(); ++lane) {
+      const auto &adapter = step.sequences[lane].request.adapter;
+      const auto found = std::find_if(step.verifyOwners.begin(), step.verifyOwners.end(),
+                                      [&](const auto &owner) { return *owner.adapter == adapter; });
+      const auto group = uint32_t(found - step.verifyOwners.begin());
+      if (found == step.verifyOwners.end()) step.verifyOwners.push_back({.adapter = &adapter});
+      masks[group] |= uint64_t{1} << lane;
+    }
+    // With one owner the physical padding may use its update too, unread.
+    if (step.verifyOwners.size() == 1) {
+      step.verifyOwners.front().count = step.rows;
+    } else {
+      const auto &layout = step.decode->step;
+      uint64_t offset = 0;
+      for (size_t i = 0; i < step.verifyOwners.size(); ++i) {
+        auto &owner = step.verifyOwners[i];
+        const uint64_t bytes = std::min(layout.rows, uint32_t(std::popcount(masks[i])) * layout.laneCap) *
+                               sizeof(uint32_t);
+        owner.indices = backend_.view(step.lora.verifyIndices, offset, bytes);
+        owner.count = ops::lora::addVerifyOwnerRows(graph, chunk.buffers.laneRows, layout, masks[i], owner.indices);
+        offset += bytes;
+      }
+    }
+  }
   return step;
+}
+
+QwenTarget::PrefillStep::Owners QwenTarget::loraOwners(const PrefillStep &step, LoraProjection target,
+                                                       const ops::Projection &base, bool outputRows) const {
+  PrefillStep::Owners result;
+  if (!step.selectsAdapter) return result;
+  const bool global = target == LoraProjection::Head || target == LoraProjection::FinalHyperDown ||
+                      target == LoraProjection::FinalHyperUp;
+  const auto update = [&](const RequestAdapter &adapter) -> const ops::ProjectionLora * {
+    if (!adapter) return base.lora ? &base.lora : nullptr;
+    return *adapter ? (*adapter)->find(global ? 0 : step.weightLayer, target) : nullptr;
+  };
+  const auto replacement = [&](const RequestAdapter &adapter) -> const ops::ProjectionReplacement * {
+    if (!adapter) return base.replacement ? &base.replacement : nullptr;
+    return *adapter ? (*adapter)->findReplacement(global ? 0 : step.weightLayer, target)
+                    : nullptr;
+  };
+  if (step.decode) {
+    for (const auto &owner : step.verifyOwners)
+      if (target == LoraProjection::Head) {
+        auto selected = headOwner(*owner.adapter, owner.count);
+        selected.indices = owner.indices;
+        result.push_back(std::move(selected));
+      } else result.push_back({owner.count, update(*owner.adapter), owner.indices, 0, nullptr,
+                               replacement(*owner.adapter)});
+  } else {
+    for (const auto &sequence : step.sequences) {
+      const uint32_t count = outputRows && !step.readRows.empty() ? 1 : sequence.rows;
+      auto selected = target == LoraProjection::Head ? headOwner(sequence.request.adapter, count)
+          : ops::LinearLoraRows{count, update(sequence.request.adapter), {}, 0, nullptr,
+                                replacement(sequence.request.adapter)};
+      if (!result.empty() && result.back().update == selected.update &&
+          result.back().savedHead == selected.savedHead &&
+          result.back().tokenizerSize == selected.tokenizerSize &&
+          result.back().replacement == selected.replacement) result.back().count += count;
+      else result.push_back(std::move(selected));
+    }
+  }
+  return result;
+}
+
+ops::PreparedInput QwenTarget::addOwnedProjection(const PrefillStep &step, LoraProjection target,
+                                                  ops::LinearBuffers buffers, const ops::Projection &base,
+                                                  const ops::LinearPlan &plan, bool outputRows) const {
+  const auto owners = loraOwners(step, target, base, outputRows);
+  buffers.loraInput = step.lora.input;
+  return linear(step).add(step.graph, std::move(buffers), base, plan, nullptr, {owners.data(), owners.size()});
 }
 
 void QwenTarget::planAttention(PrefillStep &step) const {
@@ -318,18 +446,39 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.gdnLayer++;
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  addOwnedProjection(step, LoraProjection::GdnInput,
+                     {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
+                      .prepared = std::move(normalized)},
+                     mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
   const ops::LinearPlan outputPlan = linear.plan(
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
+  const auto timeBias = [&](const RequestAdapter &adapter) -> const metal::MetalBuffer & {
+    if (adapter) {
+      if (*adapter)
+        if (const auto *bias = (*adapter)->timeBias(step.weightLayer)) return *bias;
+      return mixer.timeBias;
+    }
+    if (step.weightLayer < weightsBase_.startupTimeBias.size() && weightsBase_.startupTimeBias[step.weightLayer])
+      return weightsBase_.startupTimeBias[step.weightLayer];
+    return mixer.timeBias;
+  };
   ops::PreparedInput hidden;
   if (const QwenTargetDecodeBuffers *d = step.decode) {
+    const auto &firstBias = timeBias(step.sequences.front().request.adapter);
+    const bool mixedBias = std::ranges::any_of(step.sequences, [&](const auto &sequence) {
+      return &timeBias(sequence.request.adapter) != &firstBias;
+    });
+    if (mixedBias) {
+      for (uint32_t lane = 0; lane < step.sequences.size(); ++lane)
+        ops::RowCopy::add(step.graph, timeBias(step.sequences[lane].request.adapter),
+                          {0, geometry_.gdnValueHeads, 0}, b.gdnDecay,
+                          {lane, geometry_.gdnValueHeads, 0}, 1, geometry_.gdnValueHeads);
+    }
     hidden = ops::GDN::addDecode(
         step.graph,
         {b.gdnPacked, mixer.convolutionWeights, d->gdnStates, d->gdnPendingPaths, b.laneRows, step.rows,
-         d->step.laneCap, mixer.decay, mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
+         d->step.laneCap, mixer.decay, mixedBias ? b.gdnDecay : firstBias, mixer.mixerNorm, b.gdnHidden, d->tree,
+         b.linearScratch, mixedBias},
         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
         operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
   } else {
@@ -350,18 +499,19 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
           step.graph, backend_,
           {u16(b.gdnPacked, geometry_.packedGdnWidth), mixer.convolutionWeights, sequence.convolutionIn[layer],
            sequence.convolutionOut[layer], u16(b.gdnKeyRows, geometry_.gdnKeyRowsWidth()),
-           u16(b.gdnValues, geometry_.attentionWidth), mixer.decay, mixer.timeBias,
+           u16(b.gdnValues, geometry_.attentionWidth), mixer.decay, timeBias(sequence.request.adapter),
            f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
+
            sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
            mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth)},
           geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
           geometry_.stateLayout.cachedCodes, operators_.gdnPrefill());
     }
   }
-  linear.add(step.graph,
-             {.input = b.gdnHidden, .output = std::move(output.rows), .residual = std::move(output.residual),
-              .scratch = b.linearScratch, .prepared = std::move(hidden)},
-             mixer.outputProjection, outputPlan);
+  addOwnedProjection(step, LoraProjection::GdnOutput,
+                     {.input = b.gdnHidden, .output = std::move(output.rows), .residual = std::move(output.residual),
+                      .scratch = b.linearScratch, .prepared = std::move(hidden)},
+                     mixer.outputProjection, outputPlan);
 }
 
 // A sequence with blocks attends through the lists of its tiles of rows. A
@@ -387,10 +537,11 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
-  linear.add(step.graph,
+  addOwnedProjection(step, LoraProjection::AttentionInput,
              {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
               .prepared = std::move(normalized)},
              mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
@@ -441,10 +592,11 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   // output takes its residual later gathers them then (addReadResidual).
   metal::MetalBuffer residual =
       output.residual ? addReadResidual(step, std::move(output.residual)) : metal::MetalBuffer{};
-  linear.add(step.graph,
+  addOwnedProjection(step, LoraProjection::AttentionOutput,
              {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(residual),
               .scratch = b.linearScratch, .prepared = hidden},
-             mixer.outputProjection, outputPlan);
+             mixer.outputProjection, outputPlan, true);
+
 }
 
 // The norm writes the rows as the FFN's first plan takes them (swiGluInput):
@@ -466,7 +618,12 @@ void QwenTarget::addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops
     step.aneFfn->add(step.graph, index, buffers, std::move(residual), std::move(output), rows);
     return;
   }
-  linear.addSwiGlu(step.graph, ffn, buffers, std::move(residual), std::move(output), rows, step.rows, normalized);
+  const auto gate = loraOwners(step, LoraProjection::Gate, *ffn.gate, true);
+  const auto up = loraOwners(step, LoraProjection::Up, *ffn.up, true);
+  const auto down = loraOwners(step, LoraProjection::Down, *ffn.down, true);
+  const ops::SwiGluLoraRows owners{{gate.data(), gate.size()}, {up.data(), up.size()},
+                                   {down.data(), down.size()}, step.lora.input};
+  linear.addSwiGlu(step.graph, ffn, buffers, std::move(residual), std::move(output), rows, step.rows, normalized, owners);
 }
 
 std::optional<ops::PreparedInput> QwenTarget::addPrefillPostNormedFfn(PrefillStep &step, uint32_t index,
@@ -485,8 +642,15 @@ std::optional<ops::PreparedInput> QwenTarget::addPrefillPostNormedFfn(PrefillSte
     step.aneFfn->add(step.graph, index, buffers, stream, stream, rows, &postNorm);
     return std::nullopt;
   }
-  linear.addGateUp(step.graph, ffn, buffers, rows, step.rows, normalized);
-  linear.addProjection(step.graph, buffers.intermediate, *ffn.down, postNorm.rows, rows, buffers.scratch, step.rows);
+  const auto gate = loraOwners(step, LoraProjection::Gate, *ffn.gate, true);
+  const auto up = loraOwners(step, LoraProjection::Up, *ffn.up, true);
+  const auto down = loraOwners(step, LoraProjection::Down, *ffn.down, true);
+  const ops::SwiGluLoraRows owners{{gate.data(), gate.size()}, {up.data(), up.size()},
+                                   {down.data(), down.size()}, step.lora.input};
+  linear.addGateUp(step.graph, ffn, buffers, rows, step.rows, normalized, owners);
+  addOwnedProjection(step, LoraProjection::Down,
+                     {.input = buffers.intermediate, .output = postNorm.rows, .scratch = buffers.scratch},
+                     *ffn.down, linear.plan(*ffn.down, rows, ops::LinearEpilogue::None, nullptr, step.rows), true);
   if (const std::optional<ops::NextNorm> &next = postNorm.next)
     return ops::Normalization::addRmsResidualRms(step.graph, postNorm.rows, postNorm.weights, std::move(stream),
                                                  next->weights, next->output, width, rows, next->scratch,
@@ -497,10 +661,100 @@ std::optional<ops::PreparedInput> QwenTarget::addPrefillPostNormedFfn(PrefillSte
 
 ops::LinearInput QwenTarget::denseFfnInput(const PrefillStep &step, ops::SwiGluProjections ffn) const {
   if (step.splitsFfn()) return ops::LinearInput::Plain;
-  return linear(step).swiGluInput(ffn, step.outputRows(), step.rows);
+  const auto gate = loraOwners(step, LoraProjection::Gate, *ffn.gate, true);
+  const auto up = loraOwners(step, LoraProjection::Up, *ffn.up, true);
+  const ops::SwiGluLoraRows owners{{gate.data(), gate.size()}, {up.data(), up.size()}, {}, step.lora.input};
+  return linear(step).swiGluInput(ffn, step.outputRows(), step.rows, owners.separatesGate());
 }
 
 // A decode step's lanes route their rows alone (ops::MoeBuffers::lanes).
+void QwenTarget::planSharedExpert(PrefillStep &step, const ops::BlockMoeWeights &ffn) const {
+  step.ffn.replaceShared = !step.selectsAdapter && ffn.sharedLora;
+  if (!step.selectsAdapter || !ffn.gate.shared.outputSize) return;
+  const auto updated = [&](const RequestAdapter &adapter, LoraProjection target, const ops::Projection &base) {
+    const auto *update = !adapter ? (base.lora ? &base.lora : nullptr)
+                                  : (*adapter ? (*adapter)->find(step.weightLayer, target) : nullptr);
+    const auto *replacement = !adapter ? (base.replacement ? &base.replacement : nullptr)
+        : (*adapter ? (*adapter)->findReplacement(step.weightLayer, target) : nullptr);
+    return (update && bool(*update)) || (replacement && bool(*replacement));
+  };
+  step.ffn.replaceShared = std::ranges::all_of(step.sequences, [&](const auto &sequence) {
+    const auto &adapter = sequence.request.adapter;
+    return updated(adapter, LoraProjection::SharedGate, ffn.sharedGateProjection) ||
+           updated(adapter, LoraProjection::SharedUp, ffn.sharedUpProjection) ||
+           updated(adapter, LoraProjection::SharedDown, ffn.sharedDownProjection);
+  });
+}
+
+void QwenTarget::addOwnedRouting(PrefillStep &step, const ops::BlockMoeWeights &ffn, bool lastOnly) const {
+  const auto router = loraOwners(step, LoraProjection::Router, ffn.routerProjection, true);
+  const auto scalar = loraOwners(step, LoraProjection::SharedScalarGate, ffn.sharedScalarGateProjection, true);
+  ops::MoE::addRouting(step.graph, step.ffn, ffn, *step.moe, lastOnly,
+                       {router.data(), router.size()}, {scalar.data(), scalar.size()});
+}
+
+void QwenTarget::planRoutedExperts(PrefillStep &step, const ops::BlockMoeWeights &ffn) const {
+  step.ffn.routedLoraOwners = {};
+  if (step.routedLoraPlan) {
+    step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, step.outputRows(),
+                              step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
+    step.routedLoraPlan = false;
+  }
+  if (!step.selectsAdapter && !ffn.routedLora.projectionMask) return;
+  uint32_t begin = 0;
+  bool routedAdapters = false;
+  const bool compact = !step.readRows.empty();
+  for (uint32_t lane = 0; lane < step.sequences.size(); ++lane) {
+    const auto &sequence = step.sequences[lane];
+    const auto &adapter = sequence.request.adapter;
+    const auto *layer = !adapter ? (ffn.routedLora.projectionMask ? &ffn.routedLora : nullptr)
+                                 : (*adapter ? (*adapter)->routed(step.weightLayer) : nullptr);
+    const uint32_t end = begin + (compact ? 1u : sequence.rows);
+    step.ffn.routedLoraOwners[lane] = {layer, begin, end};
+    routedAdapters = routedAdapters || (layer && layer->projectionMask);
+    begin = end;
+  }
+  step.ffn.routedLoraScratch = step.lora.routedScratch;
+  if (routedAdapters) {
+    step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, step.outputRows(),
+                              step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill, true);
+    step.routedLoraPlan = true;
+  }
+}
+
+void QwenTarget::addSharedExpert(PrefillStep &step, const ops::BlockMoeWeights &ffn,
+                                  metal::MetalBuffer gateScratch, metal::MetalBuffer intermediate,
+                                  metal::MetalBuffer zeros, metal::MetalBuffer output) const {
+  if (!ffn.sharedLora && !(step.selectsAdapter && ffn.gate.shared.outputSize)) return;
+  const auto &gateView = ffn.sharedGateProjection;
+  const auto &upView = ffn.sharedUpProjection;
+  const auto &downView = ffn.sharedDownProjection;
+  const auto gate = loraOwners(step, LoraProjection::SharedGate, gateView, true);
+  const auto up = loraOwners(step, LoraProjection::SharedUp, upView, true);
+  const auto down = loraOwners(step, LoraProjection::SharedDown, downView, true);
+  const auto updated = [](const auto &owners) {
+    return std::ranges::any_of(owners, [](const auto &owner) {
+      return owner.count && ((owner.update && bool(*owner.update)) ||
+                             (owner.replacement && bool(*owner.replacement)));
+    });
+  };
+  if (!step.ffn.replaceShared && !updated(gate) && !updated(up) && !updated(down)) return;
+  const ops::SwiGluLoraRows owners{{gate.data(), gate.size()}, {up.data(), up.size()},
+                                   {down.data(), down.size()}, step.lora.input};
+  linear(step).addSwiGlu(step.graph, {&gateView, &upView, &downView},
+                         {step.ffn.input, gateScratch, intermediate, step.buffers.linearScratch},
+                         zeros, output, step.outputRows(), step.rows, {}, owners);
+  ops::MoeBuffers shared = step.ffn;
+  shared.output = output;
+  if (step.ffn.replaceShared) {
+    ops::lora::replaceSharedOutput(step.graph, shared, *step.moe);
+  } else {
+    ops::lora::replaceSharedOutput(step.graph, shared, *step.moe, gate);
+    ops::lora::replaceSharedOutput(step.graph, shared, *step.moe, up);
+    ops::lora::replaceSharedOutput(step.graph, shared, *step.moe, down);
+  }
+}
+
 void QwenTarget::addPrefillMoeRouting(PrefillStep &step, const ops::NormWeights &norm,
                                       const ops::BlockMoeWeights &ffn, metal::MetalBuffer residual,
                                       metal::MetalBuffer output) const {
@@ -511,27 +765,38 @@ void QwenTarget::addPrefillMoeRouting(PrefillStep &step, const ops::NormWeights 
     step.ffn.lanes = d->step.lanes;
     step.ffn.laneRows = b.laneRows;
   }
-  ops::MoE::addRouting(step.graph, step.ffn, ffn, *step.moe);
+  planSharedExpert(step, ffn);
+  planRoutedExperts(step, ffn);
+  addOwnedRouting(step, ffn);
 }
 
 void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear &linear,
                                    const ops::NormWeights &finalNorm, metal::MetalBuffer hidden,
                                    metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
-                                   ops::LinearScratch scratch) const {
+                                   ops::LinearScratch scratch, std::span<const ops::LinearLoraRows> owners,
+                                   metal::MetalBuffer loraInput) const {
   const ops::PreparedInput normalized =
       ops::Normalization::addRms(graph, {std::move(hidden), geometry_.residualElement()}, finalNorm, finalHidden,
                                  geometry_.hiddenSize, rows, scratch, linear.headInput(vocabularyProjection(), rows));
-  addHead(graph, linear, std::move(finalHidden), std::move(logits), rows, scratch, normalized);
+  addHead(graph, linear, std::move(finalHidden), std::move(logits), rows, scratch, normalized, owners,
+          std::move(loraInput));
 }
 
 void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                          metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
-                         ops::PreparedInput prepared) const {
+                         ops::PreparedInput prepared, std::span<const ops::LinearLoraRows> owners,
+                         metal::MetalBuffer loraInput) const {
+  const auto startup = headOwner(RequestAdapter{}, rows);
+  if (owners.empty() && startup.savedHead) owners = std::span(&startup, 1);
+  const bool finishes = geometry_.finishesLogits();
+  const bool ownedHead = finishes &&
+      std::ranges::any_of(owners, [](const auto &owner) { return owner.count && owner.savedHead; });
+  const auto finish = finishes ? geometry_.logitFinish() : ops::LogitFinishValues{};
   linear.addHead(graph, backend_,
-                 {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared},
-                 vocabularyProjection(), rows);
-  if (geometry_.finishesLogits())
-    ops::LogitFinish::add(graph, std::move(logits), geometry_.vocabularySize, rows, geometry_.logitFinish());
+                 {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared,
+                  .loraInput = std::move(loraInput)}, vocabularyProjection(), rows, owners, finish);
+  if (finishes && !ownedHead)
+    ops::LogitFinish::add(graph, std::move(logits), geometry_.vocabularySize, rows, finish);
 }
 
 void QwenTarget::addCapture(metal::CommandGraph &graph, uint32_t slot, metal::MetalBuffer output,
@@ -595,9 +860,10 @@ public:
   }
 
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override {
+                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                    std::span<const ops::LinearLoraRows> owners, metal::MetalBuffer loraInput) const override {
     addNormalizedHead(graph, operators_.linear(), weights_.finalNorm, std::move(hidden), std::move(finalHidden),
-                      std::move(logits), rows, scratch);
+                      std::move(logits), rows, scratch, owners, std::move(loraInput));
   }
 
 private:
@@ -631,7 +897,11 @@ private:
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const { return qwenMoeBlock(weights_.layers[index]); }
   void addPrefillExperts(PrefillStep &step, uint32_t index) const {
     const QwenTargetPrefillBuffers &b = step.buffers;
-    if (const ops::BlockMoeWeights *ffn = moe(index)) ops::MoE::addRouted(step.graph, step.ffn, *ffn, *step.moe);
+    if (const ops::BlockMoeWeights *ffn = moe(index)) {
+      ops::MoE::addExpertOutputs(step.graph, step.ffn, *ffn, *step.moe);
+      addSharedExpert(step, *ffn, step.lora.sharedGate, step.lora.sharedIntermediate, {}, step.lora.sharedOutput);
+      ops::MoE::addCombine(step.graph, step.ffn, *step.moe);
+    }
     addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
     // The draft reads its layers' output rows.
     addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);
@@ -639,9 +909,11 @@ private:
   // A decode step's head reads every row's final norm.
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {
     const metal::MetalBuffer hidden = step.buffers.hidden[geometry_.layers & 1];
-    if (const QwenTargetDecodeBuffers *d = step.decode)
+    if (const QwenTargetDecodeBuffers *d = step.decode) {
+      const auto owners = loraOwners(step, LoraProjection::Head, vocabularyProjection(), false);
       addNormalizedHead(step.graph, linear(step), weights_.finalNorm, hidden, d->finalHidden, d->logits, step.rows,
-                        step.buffers.linearScratch);
+                        step.buffers.linearScratch, {owners.data(), owners.size()}, step.lora.input);
+    }
     return hidden;
   }
 

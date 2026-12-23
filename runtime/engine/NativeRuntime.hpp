@@ -7,12 +7,14 @@
 
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace splash::engine {
 
@@ -39,6 +41,12 @@ struct NativeLoopConfig {
   // an exception, or an event it made does not fit the wire), before the
   // failure is reported. It must not throw. Empty where nothing needs to know.
   std::function<void()> engineFailed;
+  // Validates and reserves the adapter's actual allocation before returning it.
+  model::AdapterRegistry::Prepare prepareAdapter;
+  std::function<void()> releaseAdapterWorkspace;
+  // Present only when the model has an implicit startup adapter.
+  using StartupAdapter = model::AdapterRegistry::Startup;
+  std::optional<StartupAdapter> startupAdapter;
   std::function<uint64_t()> unixMicros = systemUnixMicros;
   std::function<double()> monotonicMilliseconds = awakeMilliseconds;
 };
@@ -84,9 +92,7 @@ public:
   // release since it became ready (Engine::releaseIdleWeights). Runs between
   // commands, in the control pass.
   void releaseIdleWeights();
-  void setCompletionNotifier(std::function<void()> notifier) {
-    core_.setCompletionNotifier(std::move(notifier));
-  }
+  void setCompletionNotifier(std::function<void()> notifier);
 
   // Sends the warm-up's `progress`, before announceReady, once the engine holds its weights.
   void announceWarming(const protocol::WarmingEvent &progress);
@@ -104,7 +110,7 @@ public:
     return engineFailure_;
   }
   [[nodiscard]] bool commandInFlight() const noexcept {
-    return core_.commandInFlight();
+    return adapters_.gpuBusy() || core_.commandInFlight();
   }
   // How long FdTransport may block in poll(2): until the engine's next timed
   // event (Engine::nextWakeupMilliseconds), a refused restore's retry among
@@ -152,6 +158,9 @@ private:
   bool handleStop(const protocol::StopFrame &stop);
   bool handleMask(const protocol::MaskResponseFrame &mask);
   bool handleStatus(const protocol::StatusRequestFrame &status);
+  bool handleAdapterCommand(const protocol::AdapterCommandFrame &command);
+  bool serviceAdapter();
+  std::string adapterMetadata(const model::AdapterRegistry::Metadata &metadata) const;
   bool handleRelease(const protocol::ReleaseRequestFrame &release);
   bool handleGpuShare(const protocol::GpuShareFrame &share);
   bool handlePixels(protocol::ImagePixelsFrame &pixels);
@@ -201,6 +210,9 @@ private:
   engine::Engine core_;
   std::unordered_map<uint64_t, RequestTelemetry> telemetry_;
   std::unordered_map<uint64_t, PendingMask> pendingMasks_;
+  std::function<void()> completionNotifier_;
+  uint64_t registrationId_ = 0;
+  model::AdapterRegistry adapters_;
   uint64_t nextMaskRequestId_ = 1;
   bool ready_ = false;
   bool closeConnection_ = false;

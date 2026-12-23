@@ -16,7 +16,9 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 20
+PROTOCOL_VERSION = 21
+MAX_ADAPTER_NAME_BYTES = 128
+MAX_ADAPTER_PATH_BYTES = 4096
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -61,7 +63,8 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIQ")
+_ADAPTER_COMMAND = struct.Struct("<QBIIQQQ")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -99,7 +102,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 122
+assert _REQUEST.size == 134
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -122,6 +125,7 @@ class FrameType(IntEnum):
     STOP = 0x0006
     GPU_SHARE = 0x0007
     IMAGE_PIXELS = 0x0008
+    ADAPTER_COMMAND = 0x0009
 
     READY = 0x0100
     START = 0x0101
@@ -263,7 +267,7 @@ _REQUEST_FLAG_BITS = int(
     | RequestFlag.THINKING_HEADER
 )
 # The flag the request frame sets itself when one of its image spans holds
-# more than one frame: the frame then ends with each span's frame count
+# more than one frame: each span's frame count precedes the adapter name
 # (runtime/engine/Protocol.hpp kSpanFramesFlag). Bit 4 is left to RequestFlag.
 _SPAN_FRAMES = 1 << 5
 
@@ -397,6 +401,29 @@ class RequestFrame:
     # Where the prompt's head (its system prompt and tools) ends; zero
     # without one. It must leave at least one prompt token.
     head_tokens: int = 0
+    adapter: str = ""
+    adapter_lease: int = 0
+
+
+class AdapterCommandKind(IntEnum):
+    LIST = 0
+    REGISTER = 1
+    UNLOAD = 2
+    PIN = 3
+    RELEASE = 4
+    COMMIT = 5
+    ABORT = 6
+
+
+@dataclass(slots=True, frozen=True)
+class AdapterCommandFrame:
+    correlation_id: int
+    operation: AdapterCommandKind
+    name: str = ""
+    path: str = ""
+    lease: int = 0
+    expiry_unix_micros: int = 0
+    deadline_unix_micros: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -687,6 +714,7 @@ ClientMessage: TypeAlias = (
     | StopFrame
     | GpuShareFrame
     | ImagePixelsFrame
+    | AdapterCommandFrame
 )
 EngineEvent: TypeAlias = (
     ReadyEvent
@@ -859,6 +887,8 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
             bounds = (_RELEASE_REQUEST.size, _RELEASE_REQUEST.size)
         case FrameType.GPU_SHARE:
             bounds = (_GPU_SHARE.size, _GPU_SHARE.size)
+        case FrameType.ADAPTER_COMMAND:
+            bounds = (_ADAPTER_COMMAND.size, _ADAPTER_COMMAND.size + MAX_ADAPTER_NAME_BYTES + MAX_ADAPTER_PATH_BYTES)
         case FrameType.IMAGE_PIXELS:
             # An image of the most patches, the engine checks, of the tower's
             # side, which the frame does not name.
@@ -1148,6 +1178,44 @@ def _frame(frame_type: FrameType, payload_bytes: int) -> bytearray:
     return frame
 
 
+def _utf8(value: object, maximum: int, label: str) -> bytes:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError(f"{label} must be UTF-8") from error
+    if len(encoded) > maximum:
+        raise ValueError(f"{label} exceeds its byte limit")
+    return encoded
+
+
+def _adapter_command_frame(command: AdapterCommandFrame) -> bytearray:
+    try:
+        correlation = _u64(command.correlation_id, "adapter correlation id")
+        operation = _enum_value(command.operation, AdapterCommandKind, "adapter operation")
+        name = _utf8(command.name, MAX_ADAPTER_NAME_BYTES, "adapter name")
+        path = _utf8(command.path, MAX_ADAPTER_PATH_BYTES, "adapter path")
+        lease = _u64(command.lease, "adapter lease")
+        expiry = _u64(command.expiry_unix_micros, "adapter lease expiry")
+        deadline = _u64(command.deadline_unix_micros, "adapter command deadline")
+        if ((operation == AdapterCommandKind.LIST and deadline)
+            or (operation != AdapterCommandKind.LIST and not deadline)
+            or operation == AdapterCommandKind.LIST and (name or path or lease or expiry)
+            or operation == AdapterCommandKind.UNLOAD and (not name or path or lease or expiry)
+            or operation == AdapterCommandKind.REGISTER and (not name or not path or expiry)
+            or operation == AdapterCommandKind.PIN and (path or not lease or not expiry)
+            or operation in (AdapterCommandKind.RELEASE, AdapterCommandKind.COMMIT, AdapterCommandKind.ABORT)
+            and (name or path or not lease or expiry)):
+            raise ValueError("invalid adapter command strings")
+    except ValueError as error:
+        _fail_request(IssueCode.INVALID_COUNT, str(error))
+    frame = _frame(FrameType.ADAPTER_COMMAND, _ADAPTER_COMMAND.size + len(name) + len(path))
+    _ADAPTER_COMMAND.pack_into(frame, FRAME_HEADER_BYTES, correlation, int(operation), len(name), len(path), lease, expiry, deadline)
+    frame[FRAME_HEADER_BYTES + _ADAPTER_COMMAND.size:] = name + path
+    return frame
+
+
 def _request_frame(request: RequestFrame) -> bytearray:
     """The whole request frame, header included, in one buffer that each part
     is copied into once: a prompt runs to a million tokens."""
@@ -1160,13 +1228,21 @@ def _request_frame(request: RequestFrame) -> bytearray:
         if any(span.frames != 1 for span in spans)
         else array.array("I")
     )
+    try:
+        adapter = _utf8(request.adapter, MAX_ADAPTER_NAME_BYTES, "adapter name")
+        lease = _u64(request.adapter_lease, "adapter lease")
+        if adapter and lease:
+            raise ValueError("adapter lease and name are mutually exclusive")
+    except ValueError as error:
+        _fail_request(IssueCode.LIMIT_EXCEEDED, str(error), request.request_id)
     prompt_offset = FRAME_HEADER_BYTES + _REQUEST.size
     spans_offset = prompt_offset + 4 * len(prompt)
     scores_offset = spans_offset + _IMAGE_SPAN.size * len(spans)
     end_offset = scores_offset + 4 * len(scores)
     start_offset = end_offset + 4 * len(end)
     frames_offset = start_offset + 4 * len(start)
-    payload_bytes = frames_offset + 4 * len(frames) - FRAME_HEADER_BYTES
+    adapter_offset = frames_offset + 4 * len(frames)
+    payload_bytes = adapter_offset + len(adapter) - FRAME_HEADER_BYTES
     if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
         _fail_request(issue.code, issue.message, request.request_id)
     frame = _frame(FrameType.REQUEST, payload_bytes)
@@ -1199,6 +1275,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
         ),
         request.head_tokens,
         len(start),
+        len(adapter),
+        lease,
     )
     for index, span in enumerate(request.image_spans):
         _IMAGE_SPAN.pack_into(
@@ -1219,7 +1297,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
         view[end_offset:start_offset] = memoryview(end).cast("B")
         view[start_offset:frames_offset] = memoryview(start).cast("B")
-        view[frames_offset:] = memoryview(frames).cast("B")
+        view[frames_offset:adapter_offset] = memoryview(frames).cast("B")
+        view[adapter_offset:] = adapter
     return frame
 
 
@@ -1342,15 +1421,18 @@ _UNFINGERPRINTED = frozenset(
         "absolute_deadline_unix_micros",
         "remaining_deadline_micros",
         "seed",
+        "adapter_lease",
     }
 )
 _TOKEN_FIELDS = frozenset({"prompt_tokens", "score_tokens"})
 
 
-def request_fingerprint(request: RequestFrame) -> bytes:
+def request_fingerprint(request: RequestFrame, *, adapter_version: str = "") -> bytes:
     """The SHA-256 of what a request asks the engine, which its retries share:
-    every field but those _UNFINGERPRINTED names."""
+    use the pinned adapter version, not its transient lease."""
     digest = hashlib.sha256()
+    if adapter_version:
+        digest.update(f"adapter_version:{adapter_version!r};".encode())
     for field in fields(RequestFrame):
         if field.name in _UNFINGERPRINTED:
             continue
@@ -1383,6 +1465,8 @@ def serialize_message(message: ClientMessage) -> bytearray:
             return _gpu_share_frame(message)
         if isinstance(message, ImagePixelsFrame):
             return _image_pixels_frame(message)
+        if isinstance(message, AdapterCommandFrame):
+            return _adapter_command_frame(message)
     except MemoryError as error:
         raise ProtocolError(
             _allocation_issue("allocation failed while serializing a client frame")

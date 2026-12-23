@@ -70,8 +70,8 @@ public:
   // Allocation identity and exact view range, including Private storage.
   // This compares metadata only; it never maps or reads device contents.
   [[nodiscard]] bool sameView(const MetalBuffer &other) const noexcept;
-  // Bytes [offsetBytes, offsetBytes + lengthBytes) of this view, as
-  // MetalBackend::view makes them of its backend's buffers.
+  // Bounds-checked metadata only. A worker can partition its own unpublished
+  // shared allocation without accessing the backend or its command queue.
   [[nodiscard]] MetalBuffer view(uint64_t offsetBytes, uint64_t lengthBytes) const;
   // Whether the first `bytes` bytes of this view and of `other` (its first
   // `otherBytes`) hold a byte in common: views of one allocation whose ranges

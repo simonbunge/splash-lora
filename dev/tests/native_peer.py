@@ -9,7 +9,7 @@ from dataclasses import replace
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
-_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIII")
+_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIIIQ")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
@@ -182,7 +182,7 @@ def _words(payload: bytes, offset: int, count: int) -> tuple[int, ...]:
     return struct.unpack_from(f"<{count}I", payload, offset)
 
 
-# The request flag whose frame ends with its spans' frame counts
+# The request flag whose frame carries its spans' frame counts before the adapter
 # (server/protocol.py _SPAN_FRAMES); a span of two frames is a video's group,
 # pooled 2x2 by the one tower that takes them, Muse Glimmer's.
 _SPAN_FRAMES = 1 << 5
@@ -211,6 +211,8 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         thinking_also_ends,
         head_tokens,
         thinking_start_count,
+        adapter_count,
+        adapter_lease,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
     prompt = array.array("I", payload[offset : offset + 4 * prompt_count])
@@ -249,7 +251,8 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         offset + 4 * (score_count + thinking_end_count),
         thinking_start_count,
     )
-    if flags & _SPAN_FRAMES:
+    has_span_frames = bool(flags & _SPAN_FRAMES)
+    if has_span_frames:
         counts = _words(
             payload,
             offset + 4 * (score_count + thinking_end_count + thinking_start_count),
@@ -281,6 +284,8 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
             thinking_tokens, thinking_end, thinking_also_ends, thinking_start
         ),
         head_tokens,
+        payload[offset + 4 * (score_count + thinking_end_count + thinking_start_count + (span_count if has_span_frames else 0)):][:adapter_count].decode("utf-8"),
+        adapter_lease,
     )
 
 
@@ -316,6 +321,11 @@ def decode_client_frame(
             return wire.StopFrame(*_ID.unpack(payload))
         case wire.FrameType.GPU_SHARE:
             return wire.GpuShareFrame(*_GPU_SHARE.unpack(payload))
+        case wire.FrameType.ADAPTER_COMMAND:
+            correlation, operation, name_len, path_len, lease, expiry, deadline = struct.unpack_from("<QBIIQQQ", payload)
+            name = payload[41:41 + name_len].decode("utf-8")
+            path = payload[41 + name_len:41 + name_len + path_len].decode("utf-8")
+            return wire.AdapterCommandFrame(correlation, wire.AdapterCommandKind(operation), name, path, lease, expiry, deadline)
         case wire.FrameType.IMAGE_PIXELS:
             request_id, span = _IMAGE_PIXELS.unpack_from(payload)
             return wire.ImagePixelsFrame(

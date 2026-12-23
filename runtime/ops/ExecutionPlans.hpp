@@ -148,7 +148,7 @@ public:
   // The plan of `rows` rows of `step`'s work through a MoE target's blocks,
   // whose routers are in `routerFormat` (moeRouterFormat).
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,
-                            StepKind step) const;
+                            StepKind step, bool routedAdapters = false) const;
 
   // The attention workspace that holds any one sequence's partials, a
   // prompt chunk's; and a decode step's of up to `lanes` lanes
@@ -161,7 +161,7 @@ public:
   // work, not just the most: a prompt chunk's, or a decode step's of its
   // lanes' packed rows (moe).
   [[nodiscard]] MoeWorkspace moeWorkspace(MoeShape shape, uint32_t routerFormat, uint32_t maximumRows,
-                                          StepKind step) const;
+                                          StepKind step, bool routedAdapters = false) const;
 
 private:
   std::shared_ptr<Int8PathsTaken> taken_;

@@ -100,6 +100,8 @@ static_assert(sizeof(GDNBlockSolutionAlu) == 80 + 2048,
 // silu(z).
 #define GDN_TILED_HEADS 1u
 #define GDN_SIGMOID_GATE 2u
+// Decode's time bias contains one value-head row per lane.
+#define GDN_LANE_TIME_BIAS 4u
 struct GDNGatePrefillParams {
   uint32_t flags;
 };
@@ -143,7 +145,7 @@ inline constexpr uint64_t gdn_tape_layer_bytes(uint32_t conv_dim,
 #define SPLASH_GDN_DECODE_SIMDGROUPS 8u
 
 struct GDNDecodeBatchParams {
-  uint32_t flags; // As in GDNGatePrefillParams.
+  uint32_t flags; // GDNGatePrefillParams flags and GDN_LANE_TIME_BIAS.
   uint32_t layer;
   uint64_t conv_layer_bytes;
   uint64_t recurrent_layer_bytes;

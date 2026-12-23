@@ -166,6 +166,8 @@ struct GdnDecodeBuffers final {
   // tokens.
   metal::MetalBuffer tree;
   LinearScratch linearScratch{};
+  // timeBias holds one BF16 value-head row per lane rather than one shared row.
+  bool laneTimeBias = false;
 };
 
 // A lane's decode step to fold rows of alone (GDN::addFold): the state of

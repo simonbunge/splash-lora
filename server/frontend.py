@@ -1,10 +1,12 @@
 """Prepare API requests for generation."""
 
+import copy
 import hashlib
 import json
 import secrets
 import threading
 from array import array
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
@@ -13,6 +15,7 @@ from itertools import count
 from pathlib import Path
 
 from jinja2 import TemplateError
+from tokenizers import AddedToken
 
 from . import images as image_input
 from . import protocol as wire
@@ -28,6 +31,12 @@ from .chat_templates import (
     TOOL_CALL_ID_NEEDED,
     render_chat_template,
     template_options,
+)
+from .constraints import (
+    ConstraintFactory,
+    TokenizerContractError,
+    check_capabilities,
+    validate_tokenizer,
 )
 from .diagnostics import print_status
 from .documents import render_files
@@ -237,6 +246,23 @@ class GenerationOptions:
     # The thinking tokens of a request that thinks, after which its thinking
     # closes; None for no cap.
     thinking_token_budget: int | None
+    adapter: str = ""
+
+
+class _AdapterFrontendMixin:
+    """Keep request-independent state and admission counters on the base."""
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    def __setattr__(self, name, value):
+        if name in {
+            "_base", "tokenizer", "prompt_tokenizer", "constraint_factory",
+            "turn_openings",
+        }:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._base, name, value)
 
 
 class Frontend:
@@ -368,6 +394,56 @@ class Frontend:
         self.rejected_calls = RejectedCalls()
         # The schema keywords best-effort answers were generated without.
         self.unenforced_keywords = KeywordCounts()
+        self._adapter_views = OrderedDict()
+        self._adapter_views_lock = threading.Lock()
+
+    def for_adapter_tokens(self, pin_result):
+        """A frontend bound to the vocabulary of the pinned native snapshot."""
+        tokens = tuple(pin_result.get("added_tokens", ()))
+        if not tokens:
+            return self
+        start = pin_result["first_added_token"]
+        key = (start, tokens)
+        with self._adapter_views_lock:
+            view = self._adapter_views.get(key)
+            if view is not None:
+                self._adapter_views.move_to_end(key)
+                return view
+
+            tokenizer = copy.deepcopy(self.tokenizer)
+            added = [
+                AddedToken(
+                    text, single_word=False, lstrip=False, rstrip=False,
+                    normalized=True, special=False,
+                )
+                for text in tokens
+            ]
+            if tokenizer.add_tokens(added, special_tokens=False) != len(tokens) or any(
+                tokenizer.convert_tokens_to_ids(text) != start + offset
+                for offset, text in enumerate(tokens)
+            ):
+                raise TokenizerContractError(
+                    "adapter tokens do not append at the native token IDs"
+                )
+            ready = self.backend.runtime.capabilities
+            validate_tokenizer(tokenizer, self.chat_format, tokens)
+            check_capabilities(tokenizer, self.chat_format, ready)
+            prompt_tokenizer = PromptTokenizer(
+                tokenizer, self.chat_format.message_boundary,
+                ready.max_context_tokens, ready.max_concurrent_requests,
+                quote_literals=self.chat_format.quote_literals, ordinary_tokens=tokens,
+            )
+            table = ConstraintFactory.table(
+                tokenizer, self.chat_format, ready.vocabulary_size
+            )
+            view = _AdapterFrontend(
+                self, tokenizer, prompt_tokenizer,
+                ConstraintFactory(table, ready),
+            )
+            self._adapter_views[key] = view
+            if len(self._adapter_views) > 4:
+                self._adapter_views.popitem(last=False)
+            return view
 
     def accepts_model(self, model):
         """Whether a request may name `model`: a name the server answers to,
@@ -770,7 +846,9 @@ class Frontend:
             remaining_request_time(deadline)
             return tokens
 
-    def score_job(self, prompt_tokens, slot_ids, deadline, priority, cache_salt):
+    def score_job(
+        self, prompt_tokens, slot_ids, deadline, priority, cache_salt, adapter=""
+    ):
         """A job that reads the logits of `slot_ids` where the prompt ends and
         generates nothing: what a scoring API submits."""
         return Job(
@@ -784,6 +862,7 @@ class Frontend:
             score_tokens=tuple(slot_ids),
             public_id=secrets.token_hex(16),
             cache_salt=cache_salt,
+            adapter=adapter,
         )
 
     def apply_template(self, body, *, deadline):
@@ -1549,6 +1628,7 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             self._thinking_token_budget(body),
+            request_fields.lora_adapter(body),
         )
 
     def _thinking_token_budget(self, body):
@@ -1593,8 +1673,21 @@ class Frontend:
             deadline=deadline,
             priority=options.priority,
             cache_salt=options.cache_salt,
+            adapter=options.adapter,
             stop_sequences=options.stop_sequences,
             flags=flags,
             public_id=secrets.token_hex(16),
             **fields,
+        )
+
+
+class _AdapterFrontend(_AdapterFrontendMixin, Frontend):
+    def __init__(self, base, tokenizer, prompt_tokenizer, constraint_factory):
+        self._base = base
+        self.tokenizer = tokenizer
+        self.prompt_tokenizer = prompt_tokenizer
+        self.constraint_factory = constraint_factory
+        self.turn_openings = tuple(
+            tuple(tokenizer(text, add_special_tokens=False)["input_ids"])
+            for text in base.chat_format.turn_openings
         )

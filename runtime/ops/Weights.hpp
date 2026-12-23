@@ -121,6 +121,7 @@ struct ProjectionShape final {
   // whose input rotation covers blocks of rotationBlock inputs.
   bool trellis = false;
   uint32_t rotationBlock = 0;
+  bool replacement = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -232,6 +233,9 @@ struct ProjectionLora final {
     // bf16 rows [the segment's outputSize][rank]; none: no update.
     metal::MetalBuffer b;
     uint32_t slot = 0;
+    // FP32 per-output B bias (already scaled) or DoRA magnitude / norm.
+    metal::MetalBuffer bias{};
+    metal::MetalBuffer magnitudeRatio{};
   };
   uint32_t rank = 0;
   uint32_t slots = 0;
@@ -241,6 +245,17 @@ struct ProjectionLora final {
   [[nodiscard]] explicit operator bool() const noexcept { return rank != 0; }
   // The values of a row of t.
   [[nodiscard]] uint32_t values() const noexcept { return slots * rank; }
+};
+
+// Full saved linear modules replace only their logical output slice.
+struct ProjectionReplacement final {
+  struct Slice final {
+    uint32_t column = 0, rows = 0, inputs = 0;
+    metal::MetalBuffer weight, bias;
+    bool float32 = false;
+  };
+  std::vector<Slice> slices;
+  [[nodiscard]] explicit operator bool() const noexcept { return !slices.empty(); }
 };
 
 // A projection of outputSize x inputSize. Its segments tile its leading
@@ -288,8 +303,8 @@ public:
       for (const QuantizedSegment &s : weights_.segments) bits16 = std::max(bits16, 2 * s.trellisCode);
       return {.outputSize = outputSize, .inputSize = inputSize, .rotated = true, .registerFormats = false,
               .weightBits16 = bits16, .prefillInt8Formats = false, .planOutputs = planOutputs_,
-              .float32Output = destination == FloatOutput::Float32, .trellis = true,
-              .rotationBlock = rotation.block};
+              .loraValues = lora.values(), .float32Output = destination == FloatOutput::Float32, .trellis = true,
+              .rotationBlock = rotation.block, .replacement = bool(replacement)};
     }
     bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true, light = true;
     FormatClassifier classes;
@@ -317,7 +332,7 @@ public:
             weights && decodeInt8Formats,
             planOutputs_,
             lora.values(),
-            destination == FloatOutput::Float32};
+            destination == FloatOutput::Float32, false, 0, bool(replacement)};
   }
 
   // Two or three projections of one input, each one unrotated tensor of one
@@ -392,6 +407,7 @@ public:
   // projection; a loader attaches it (one ProjectionLora::Segment per
   // segment).
   ProjectionLora lora;
+  ProjectionReplacement replacement;
 
 private:
   BlockWeights weights_;

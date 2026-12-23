@@ -138,6 +138,10 @@ struct LaneShape final {
   uint32_t rowCap = std::numeric_limits<uint32_t>::max();
   bool spill = false;
   bool ended = false;
+  // Routed adapters can change precision on different layers. A command
+  // joins only equal active identities while int8 expert prefill is eligible.
+  const void *routedAdapter = nullptr;
+  std::optional<uint32_t> adapterActivation;
 };
 
 // The command between its passes as planning reads it: its plan at its next

@@ -159,7 +159,7 @@ class TokenizerContractError(ValueError):
     its engine serves by."""
 
 
-def validate_tokenizer(tokenizer, chat_format):
+def validate_tokenizer(tokenizer, chat_format, ordinary_tokens=()):
     """Before the engine starts, refuse a tokenizer that does not encode the
     tags chat_format reads the model's output by as that format has them:
     the close of thinking, the model's own opening of it where the model
@@ -174,7 +174,7 @@ def validate_tokenizer(tokenizer, chat_format):
     (tokenization.added_tokens), which would serve a prompt that quotes a tag
     with the tag as its control token."""
     try:
-        added_tokens(tokenizer)
+        added_tokens(tokenizer, ordinary_tokens)
     except ValueError as error:
         raise TokenizerContractError(str(error)) from None
     vocabulary = tokenizer.get_vocab()

@@ -157,6 +157,59 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
   return formats;
 }
 
+uint32_t routedLoraMask(const MoeBuffers &buffers) {
+  uint32_t mask = 0;
+  for (const auto &owner : buffers.routedLoraOwners)
+    if (owner.layer) mask |= owner.layer->projectionMask;
+  return mask;
+}
+
+struct RoutedLoraDispatch {
+  RoutedLoraParams params{};
+  std::shared_ptr<const std::vector<metal::MetalBuffer>> addresses;
+};
+
+RoutedLoraDispatch routedLoraDispatch(const MoeBuffers &buffers, const BlockMoeWeights &weights,
+                                      const MoePlan &plan, MoeGgufGateUpParams base) {
+  RoutedLoraDispatch result;
+  auto &p = result.params;
+  p.base = base;
+  p.ownerCount = SPLASH_MAXIMUM_BATCH_WIDTH;
+  p.lanes = buffers.lanes;
+  p.groupedRows = plan.rows() * plan.shape().routesPerToken();
+  p.rankOffset = (uint64_t{std::min(plan.rows(), uint32_t{MOE_NARROW_ROWS})} *
+                      plan.shape().routesPerToken() + 63) * plan.shape().hiddenSize * sizeof(uint16_t);
+  auto table = std::make_shared<std::vector<metal::MetalBuffer>>(*weights.chunks.planes());
+  p.addressBase = static_cast<uint32_t>(table->size());
+  const RoutedLoraLayer *first = nullptr;
+  for (uint32_t i = 0; i < p.ownerCount; ++i) {
+    const auto &owner = buffers.routedLoraOwners[i];
+    p.rowBegin[i] = owner.rowBegin;
+    p.rowEnd[i] = owner.rowEnd;
+    if (owner.layer && owner.layer->projectionMask) {
+      p.presentMask |= uint64_t{1} << i;
+      p.maxRank = std::max(p.maxRank, owner.layer->maxRank);
+      if (!first) first = owner.layer;
+      requireBytes(owner.layer->entries, uint64_t{3} * plan.shape().experts * sizeof(RoutedLoraEntry),
+                   "routed LoRA entries");
+      requireBytes(owner.layer->weights, 1, "routed LoRA weights");
+    }
+  }
+  if (!first || !p.maxRank) throw std::invalid_argument("invalid routed LoRA layers");
+  requireBytes(buffers.routedLoraScratch, routedLoraScratchBytes(plan.shape(), plan.rows(), p.maxRank),
+               "routed LoRA scratch");
+  for (uint32_t i = 0; i < p.ownerCount; ++i) {
+    const auto *layer = (p.presentMask & (uint64_t{1} << i)) ? buffers.routedLoraOwners[i].layer : first;
+    table->push_back(layer->weights);
+    table->push_back(layer->entries);
+  }
+  table->push_back(buffers.routedLoraScratch);
+  table->push_back(buffers.scratch.groupedRoutes);
+  table->push_back(p.lanes ? buffers.laneRows : buffers.scratch.groupedRoutes);
+  result.addresses = std::move(table);
+  return result;
+}
+
 // The expert passes over the grouped tiles `range` names (MOE_TILES_*), each
 // on the grid of those live tiles that the grouping wrote (MoeTileCount),
 // within the column tiles of `group` and maximumTiles(), the routed experts in
@@ -216,6 +269,60 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const std::array<uint32_t, 4> gateUpFormats =
       passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId});
   const std::array<uint32_t, 2> downFormats = passFormats<2>({down.routed.formatId, down.shared.formatId});
+  if (const uint32_t loraMask = routedLoraMask(buffers)) {
+    const std::string adaptedKernel = mma ? kernel : "moe_expert_gguf_m" + std::to_string(plan.tileRows());
+    auto lora = routedLoraDispatch(buffers, weights, plan, gateUpParams);
+    const bool gatherNarrow = mma && plan.narrow();
+    if (gatherNarrow) {
+      graph.add("moe_gather_rows",
+                {buffers.input, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount,
+                 buffers.routedLoraScratch},
+                MoeGatherParams{shape.hiddenSize, shape.routesPerToken()},
+                {tiles, shape.hiddenSize / 256, 1});
+      lora.params.base.input_rows = 0;
+    }
+    const auto &input = gatherNarrow ? buffers.routedLoraScratch
+                        : plan.readsInPlace() ? buffers.input : scratch.groupedInput;
+    if (loraMask & 3u) {
+      graph.add("routed_lora_ax", {input, scratch.tileDescriptors, scratch.tileCount}, lora.params,
+                {2, tiles, 1}, {256, 1, 1});
+      graph.addresses(lora.addresses, true);
+    }
+    metal::BufferList loraBuffers{
+        input, scratch.tileDescriptors, scratch.tileCount, gate.shared.plane0, gate.shared.plane1Slot(),
+        gate.shared.meta, up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
+        scratch.expertIntermediate, slots, weights.expertScales};
+    if (!mma) loraBuffers.push_back(scratch.groupedRoutes);
+    graph.add(adaptedKernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + "_lora",
+              std::move(loraBuffers), lora.params, {group.gate_up_columns, tiles, 1}, gateUpGrid,
+              {GGUF_STAGED_THREADS, 1, 1});
+    graph.specialize({{MOE_CONSTANT_FORMAT0, gateUpFormats[0]}, {MOE_CONSTANT_FORMAT1, gateUpFormats[1]},
+                      {MOE_CONSTANT_FORMAT2, gateUpFormats[2]}, {MOE_CONSTANT_FORMAT3, gateUpFormats[3]}});
+    graph.addresses(lora.addresses);
+    if (loraMask & 4u) {
+      lora.params.projectionOffset = 2;
+      graph.add("routed_lora_ax", {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount},
+                lora.params, {1, tiles, 1}, {256, 1, 1});
+      graph.addresses(lora.addresses, true);
+    }
+    const RoutedLoraDownParams downLora{downParams, lora.params};
+    if (loraMask & 4u) {
+      graph.add(adaptedKernel + "_down" + slices + "_lora",
+                {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
+                 down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
+                downLora, {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS, 1, 1});
+      graph.specialize({{MOE_CONSTANT_FORMAT0, downFormats[0]}, {MOE_CONSTANT_FORMAT1, downFormats[1]}});
+      graph.addresses(lora.addresses);
+    } else {
+      graph.add(adaptedKernel + "_down" + slices,
+                {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
+                 down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
+                downParams, {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS, 1, 1});
+      graph.specialize({{MOE_CONSTANT_FORMAT0, downFormats[0]}, {MOE_CONSTANT_FORMAT1, downFormats[1]}});
+      graph.addresses(weights.chunks.planes());
+    }
+    return;
+  }
   // The chained passes: their grid the gate/up and down column tiles of every live tile, their counters past the
   // tile count, which the grouping zeroed where it chains (groupParams), their formats the gate/up pass's then the
   // down pass's.
@@ -334,7 +441,9 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
                            (split ? MOE_MMA_SPLIT : 1),
                        shape.hiddenSize / GGUF_TILE_COLUMNS / plan.configuration().downColumnTiles,
                        weights.stream != nullptr && !trellis, buffers.lanes,
-                       plan.configuration().chainedPasses && !weights.stream && !trellis};
+                       plan.configuration().chainedPasses && !weights.stream && !trellis && !routedLoraMask(buffers),
+                       buffers.replaceShared};
+  if (routedLoraMask(buffers)) group.down_columns = shape.hiddenSize / GGUF_TILE_COLUMNS;
   // The trellis passes' threadgroups each run an output block of a tile (moe_trellis_pass): the gate's and the
   // up's, then the down's.
   if (trellis) {
@@ -496,13 +605,16 @@ void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
 }
 
 void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
-                     const MoePlan &plan, bool lastOnly) {
-  // The int8 passes run resident experts (RuntimeGeometry::from plans them for no streamed ones), and their plan holds
-  // no grouped rows for the bf16 passes a streamed block would run.
-  if (plan.configuration().int8Passes && weights.stream)
-    throw std::invalid_argument("a MoE plan on int8 activations has no passes for streamed experts");
+                     const MoePlan &plan, bool lastOnly, std::span<const LinearLoraRows> routerOwners,
+                     std::span<const LinearLoraRows> scalarOwners) {
+  if (plan.configuration().int8Passes && (weights.stream || routedLoraMask(buffers)))
+    throw std::invalid_argument("a MoE plan on int8 activations has no passes for streamed or adapted experts");
+  if (plan.configuration().matrixTile && routedLoraMask(buffers))
+    throw std::invalid_argument("a matrix MoE plan has no grouped input for adapted experts");
   const MoeShape shape = plan.shape();
   const uint32_t rows = plan.rows();
+  if (weights.gate.routed.isTrellis() && routedLoraMask(buffers))
+    throw std::invalid_argument("routed expert LoRA does not support trellis experts");
   validate(weights, shape);
   const MoeWorkspace &required = plan.workspace();
   const uint64_t hiddenRows = uint64_t{rows} * shape.hiddenSize * sizeof(uint16_t);
@@ -519,9 +631,16 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   if (lastOnly && (lanes || shape.sharedSlices != 1 || weights.stream))
     throw std::invalid_argument("last-row routing takes a resident prefill with one shared slice");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
+  const auto startup = [rows](const Projection &p) {
+    return LinearLoraRows{rows, p.lora ? &p.lora : nullptr, {}, 0, nullptr,
+                          p.replacement ? &p.replacement : nullptr};
+  };
+  const auto router = startup(weights.routerProjection), scalar = startup(weights.sharedScalarGateProjection);
+  if (routerOwners.empty() && (router.update || router.replacement)) routerOwners = {&router, 1};
+  if (scalarOwners.empty() && (scalar.update || scalar.replacement)) scalarOwners = {&scalar, 1};
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().router);
+                 plan.configuration().router, routerOwners, scalarOwners);
   // The expert passes launch the live tiles alone, on grids the grouping
   // writes with the tile count: a one-lane 35B decode step fills a median of
   // 30 of the 65 tiles it could, and the idle ones' threadgroups, returning at
@@ -562,7 +681,7 @@ void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers
     addInt8Experts(graph, buffers, weights, plan, group);
   } else {
     const MoeShape shape = plan.shape();
-    const bool direct = plan.configuration().ggufTile == MoeGgufTile::Mma && plan.tileRows() == 8 &&
+    const bool direct = !routedLoraMask(buffers) && plan.configuration().ggufTile == MoeGgufTile::Mma && plan.tileRows() == 8 &&
                         shape.gateSoftcap && !shape.sharedSlices && shape.routesPerToken() == 8 &&
                         weights.gate.routed.formatId == GGUF_FMT_NVFP4 && weights.up.routed.formatId == GGUF_FMT_NVFP4;
     if (!direct) addGather(graph, buffers, plan);
@@ -604,7 +723,8 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
-                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan) {
+                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan,
+                    std::span<const LinearLoraRows> routerOwners, std::span<const LinearLoraRows> scalarOwners) {
   // The router's fp32 scores, in the format its checkpoint holds it
   // (BlockMoeWeights), in rows of routerWidth() expert slots, as the select
   // kernel of that width reads, which weights gated shared slices by the
@@ -612,6 +732,27 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   const uint32_t width = shape.routerWidth();
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerPlan);
   const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
+  const auto adapt = [&](std::span<const LinearLoraRows> owners, bool scalar) {
+    uint32_t first = 0;
+    for (const auto &owner : owners) {
+      const uint32_t begin = owner.indices ? owner.indexBase : first;
+      if (!owner.indices) first += owner.count;
+      if (!owner.count || (!owner.update && !owner.replacement)) continue;
+      const auto *replacement = owner.replacement ? &owner.replacement->slices.at(0) : nullptr;
+      const auto *segment = owner.update ? &owner.update->segments.at(0) : nullptr;
+      if (scalar && !shape.sharedGate) throw std::invalid_argument("missing shared scalar gate");
+      const auto &bias = replacement ? replacement->bias : segment->bias;
+      const auto &ratio = segment ? segment->magnitudeRatio : metal::MetalBuffer{};
+      const MoeRouteLoraParams p{route, begin, width, owner.update ? owner.update->rank : 0,
+                                 uint32_t(bool(owner.indices)), uint32_t(scalar), uint32_t(bool(bias)),
+                                 uint32_t(bool(ratio)), uint32_t(replacement && replacement->float32)};
+      graph.add("moe_route_lora", {input, replacement ? replacement->weight : owner.update->a.plane0,
+                                    segment ? segment->b : input, bias ? bias : input, ratio ? ratio : input,
+                                    owner.indices ? owner.indices : input, scalar ? sharedScalarGate.plane0 : input,
+                                    scalar ? routingWeights : scores}, p, {owner.count, 1, 1}, {width, 1, 1});
+    }
+  };
+  adapt(routerOwners, false);
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},
@@ -622,6 +763,7 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   if (shape.sharedGate) bindings.insert(bindings.end(), {input, sharedScalarGate.plane0});
   bindings.insert(bindings.end(), {selected, routingWeights});
   graph.add(select, std::move(bindings), route, {rows, 1, 1}, {width, 1, 1});
+  adapt(scalarOwners, true);
 }
 
 uint32_t MoE::expertLoadGroups(const MoeExpertLoadParams &params) noexcept {

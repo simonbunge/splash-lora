@@ -37,9 +37,13 @@ def _read_manifest(manifest):
 def pinned_adapter(snapshot, folder):
     """Only a standalone LoRA download owns a subfolder of its snapshot."""
     prefix = folder.relative_to(snapshot).as_posix() + "/"
-    names = {prefix + name for name in assembly.LORA_FILES}
     record = models.read_json(_manifest(snapshot, "lora", prefix))
-    return record.keys() == names and all((snapshot / name).is_file() for name in names)
+    names = set(record)
+    return (
+        prefix + "adapter_config.json" in names
+        and any(name.startswith(prefix) and name.endswith(".safetensors") for name in names)
+        and all(name.startswith(prefix) and (snapshot / name).is_file() for name in names)
+    )
 
 
 def _record(path, old=None):
@@ -115,14 +119,21 @@ def _files(repo, kind, prefix):
     # Check the small config before fetching any weights. In particular,
     # a target can have the same checkpoint filenames as a draft.
     if kind == "lora":
-        config, weights = (prefix + name for name in assembly.LORA_FILES)
-        if missing := {config, weights} - repo.files:
-            raise models.ModelError(
-                f"{repo.name} lacks PEFT LoRA files: {', '.join(sorted(missing))}"
-            )
+        config = prefix + "adapter_config.json"
+        if any(name.startswith(prefix + "chat_templates/") for name in repo.files):
+            raise models.ModelError("unsupported LoRA chat_templates directory")
+        if config not in repo.files:
+            raise models.ModelError(f"{repo.name} lacks PEFT LoRA files: {config}")
+        names = {
+            name[len(prefix):] for name in repo.files
+            if name.startswith(prefix) and "/" not in name[len(prefix):]
+        }
+        if not any(name.endswith(".safetensors") for name in names):
+            raise models.ModelError(f"{repo.name} lacks adapter_model.safetensors or adapter weight shards")
         if models.read_json(repo.file(config)).get("peft_type") != "LORA":
             raise models.ModelError(f"{repo.name} is not a PEFT LoRA adapter")
-        return config, {weights}
+        selected = assembly.lora_names(names, lambda name: repo.file(prefix + name))
+        return config, {prefix + name for name in selected if name.endswith(".safetensors")}
 
     config = "config.json"
     if models.read_json(repo.file(config)).get("architectures") != [
@@ -170,12 +181,6 @@ def _check_weights(path, kind, config):
                         raise models.ModelError(
                             f"expected {dtype} for draft tensor {name} in {path.name}"
                         )
-            else:
-                for side in ("A", "B"):
-                    if not any(n.endswith(f".lora_{side}.weight") for n in names):
-                        raise models.ModelError(
-                            f"missing LoRA {side} weights in {path.name}"
-                        )
     except SafetensorError as error:
         raise models.ModelError(f"invalid {path.name}: {error}") from error
 
@@ -194,6 +199,15 @@ def _names(repo, kind, config, weights):
     names = {config, *weights}
     if kind == "draft" and INDEX in repo.files:
         names.add(INDEX)
+    elif kind == "lora":
+        prefix = config[:-len("adapter_config.json")]
+        names |= {
+            name for name in repo.files
+            if name.startswith(prefix) and "/" not in name[len(prefix):]
+            and (name[len(prefix):] in assembly.LORA_SIDECARS
+                 or name[len(prefix):] == assembly.LORA_INDEX
+                 or name.endswith(".py"))
+        }
     return names
 
 
@@ -267,9 +281,9 @@ def _resolve(name, kind, prefix):
                 hub._interruptible(_repair, repo, filename)
 
     try:
-        repair({config} if kind == "lora" else {config, INDEX})
+        repair({config, prefix + assembly.LORA_INDEX} if kind == "lora" else {config, INDEX})
         config, weights = _files(repo, kind, prefix)
-        repair(weights)
+        repair(_names(repo, kind, config, weights))
         return repo, config, weights, record
     except models.ModelError as error:
         if not repo.unreachable_reason:

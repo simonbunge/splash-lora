@@ -1,4 +1,5 @@
 #include "model/MuseGlimmerTarget.hpp"
+#include "model/LoraAdapter.hpp"
 
 #include "ops/AneFfn.hpp"
 #include "ops/Normalization.hpp"
@@ -40,9 +41,10 @@ std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGrap
 
 void MuseGlimmerTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                                      metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
-                                     ops::LinearScratch scratch) const {
+                                     ops::LinearScratch scratch, std::span<const ops::LinearLoraRows> owners,
+                                     metal::MetalBuffer loraInput) const {
   addNormalizedHead(graph, operators_.linear(), weights_.finalNorm, std::move(hidden), std::move(finalHidden),
-                    std::move(logits), rows, scratch);
+                    std::move(logits), rows, scratch, owners, std::move(loraInput));
 }
 
 void MuseGlimmerTarget::addPrefillBegin(PrefillStep &step) const {
@@ -114,7 +116,9 @@ metal::MetalBuffer MuseGlimmerTarget::addPrefillEnd(PrefillStep &step) const {
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     const std::optional<ops::PreparedInput> finalNorm = std::exchange(step.normalized, std::nullopt);
     if (!finalNorm) throw std::logic_error("a Muse Glimmer decode step's last layer wrote no final norm");
-    addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch, *finalNorm);
+    const auto owners = loraOwners(step, LoraProjection::Head, vocabularyProjection(), false);
+    addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch, *finalNorm,
+            {owners.data(), owners.size()}, step.lora.input);
   }
   return step.buffers.hidden[0];
 }

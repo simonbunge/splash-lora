@@ -34,6 +34,11 @@ static_assert(sizeof(MoeRouteParams) == 16,
 
 // A biased selection's routing (ops::MoeShape::selectionBias): the scale of
 // its routing weights beside the routing's parameters.
+struct MoeRouteLoraParams {
+  MoeRouteParams route;
+  uint32_t first, width, rank, indexed, scalar, bias, ratio, replacement_f32;
+};
+
 struct MoeBiasedRouteParams {
   MoeRouteParams route;
   float scale;
@@ -152,10 +157,11 @@ struct MoeGroupParams {
   uint32_t streamed;
   uint32_t lanes;
   uint32_t chained;
+  uint32_t skip_shared;
 };
 
-static_assert(sizeof(MoeGroupParams) == 36,
-              "MoE grouping parameters are 36 bytes on both sides");
+static_assert(sizeof(MoeGroupParams) == 40,
+              "MoE grouping parameters are 40 bytes on both sides");
 
 // The most rows of a narrow step (ops::MoePlan::narrow), whose staged gate/up
 // pass reads its rows in place (MoeGgufGateUpParams), all of them in an 8-row

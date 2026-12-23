@@ -1561,6 +1561,23 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(status.json, READY_STATUS)
         self.assertTrue(runtime.ready)
 
+    def test_adapter_mutation_carries_its_wait_deadline(self):
+        def handler(process, message):
+            if isinstance(message, wire.AdapterCommandFrame):
+                process.send(wire.StatusJsonEvent(message.correlation_id, b"{}"))
+
+        factory = FakeFactory(handler)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        before = time.time_ns() // 1000
+        runtime.adapter_command(wire.AdapterCommandKind.REGISTER, "test", "/adapter", timeout=1)
+        after = time.time_ns() // 1000
+        sent = factory.processes[0].stdin.messages(wire.AdapterCommandFrame)[0]
+        self.assertGreaterEqual(sent.deadline_unix_micros, before)
+        self.assertLessEqual(sent.deadline_unix_micros, after + 1_000_000)
+
     def test_release_weights_is_answered_by_the_correlated_status(self):
         def handler(process, message):
             if isinstance(message, wire.ReleaseRequestFrame):

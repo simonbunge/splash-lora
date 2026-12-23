@@ -236,6 +236,18 @@ def parse_sparse_kv_memory(value):
     return _memory_size(value, "1200M", ())
 
 
+def parse_lora_root(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must name a directory")
+    try:
+        root = Path(value).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise argparse.ArgumentTypeError("must name an existing directory") from None
+    if not root.is_dir():
+        raise argparse.ArgumentTypeError("must name an existing directory")
+    return root
+
+
 def parse_cache_dir(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a directory")
@@ -725,6 +737,16 @@ class ServeOption:
 
 
 SERVE_OPTIONS = (
+    ServeOption(
+        "--lora-root",
+        "requests",
+        dict(
+            type=parse_lora_root,
+            default=None,
+            metavar="DIRECTORY",
+            help="enable local adapter management under this directory",
+        ),
+    ),
     ServeOption(
         "--host",
         "network",
