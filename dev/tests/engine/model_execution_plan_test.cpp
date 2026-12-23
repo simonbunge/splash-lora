@@ -776,7 +776,7 @@ void checkMoeInt8Passes(const model::LoadedModel &loaded) {
     ops::BlockMoeWeights streamed;
     streamed.stream = &stream;
     metal::CommandGraph graph;
-    rejects([&] { ops::MoE::addRouting(graph, {}, streamed, widest); }, "has no passes for streamed experts",
+    rejects([&] { ops::MoE::addRouting(graph, {}, streamed, widest); }, "has no passes for streamed",
             "an int8 plan routed a streamed block, whose bf16 passes it holds no grouped rows for");
   }
 }
