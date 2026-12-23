@@ -142,9 +142,13 @@ class AdapterManagementTests(HarnessTestCase):
                 ("/v1/adapters", {"name": "example", "path": "adapter"}),
                 ("/v1/adapters/unload", {"name": "example"}),
             )
-            with mock.patch.object(harness.backend, "adapter_command", side_effect=command):
+            with mock.patch.object(
+                harness.backend, "adapter_command", side_effect=command
+            ):
                 capacity = harness.server.adapter_control_capacity
-                with concurrent.futures.ThreadPoolExecutor(max_workers=capacity) as pool:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=capacity
+                ) as pool:
                     futures = [
                         pool.submit(harness.request, "POST", *paths[i % 2])
                         for i in range(capacity)
@@ -155,9 +159,14 @@ class AdapterManagementTests(HarnessTestCase):
                         for path, body in paths:
                             status, _, payload = harness.request("POST", path, body)
                             self.assertEqual(status, 503)
-                            self.assertEqual(json.loads(payload)["error"]["code"], "frontend_overloaded")
+                            self.assertEqual(
+                                json.loads(payload)["error"]["code"],
+                                "frontend_overloaded",
+                            )
                         self.assertEqual(
-                            harness.request("POST", "/v1/chat/completions", chat_body())[0],
+                            harness.request(
+                                "POST", "/v1/chat/completions", chat_body()
+                            )[0],
                             503,
                         )
                     finally:
@@ -167,12 +176,12 @@ class AdapterManagementTests(HarnessTestCase):
                 self._wait_for_http_active(harness.server.adapter_controls, 0)
                 for path, body in paths:
                     self.assertEqual(harness.request("POST", path, body)[0], 200)
-            self.assertEqual(
-                harness.request("POST", "/v1/adapters/unload", {})[0], 400
-            )
+            self.assertEqual(harness.request("POST", "/v1/adapters/unload", {})[0], 400)
             with mock.patch.object(harness.backend, "adapter_command", return_value={}):
                 self.assertEqual(
-                    harness.request("POST", "/v1/adapters/unload", {"name": "example"})[0],
+                    harness.request("POST", "/v1/adapters/unload", {"name": "example"})[
+                        0
+                    ],
                     200,
                 )
 
@@ -190,15 +199,21 @@ class AdapterManagementTests(HarnessTestCase):
                 ("/v1/adapters", {"name": "example", "path": "adapter"}),
                 ("/v1/adapters/unload", {"name": "example"}),
             )
-            with mock.patch.object(harness.backend, "adapter_command", return_value={}) as command:
+            with mock.patch.object(
+                harness.backend, "adapter_command", return_value={}
+            ) as command:
                 for path, body in paths:
                     with self.subTest(path=path):
                         self.assertEqual(harness.request("POST", path, body)[0], 401)
                         self.assertEqual(
-                            harness.request("POST", path, {"padding": "x" * 129}, headers)[0],
+                            harness.request(
+                                "POST", path, {"padding": "x" * 129}, headers
+                            )[0],
                             413,
                         )
-                        self.assertEqual(harness.request("POST", path, body, headers)[0], 200)
+                        self.assertEqual(
+                            harness.request("POST", path, body, headers)[0], 200
+                        )
                 self.assertEqual(command.call_count, 2)
 
     def test_management_authentication_and_canonical_paths(self):
@@ -218,29 +233,37 @@ class AdapterManagementTests(HarnessTestCase):
             (root / "escape").symlink_to(outside, target_is_directory=True)
             harness.server.lora_root = root.resolve()
             with mock.patch.object(
-                harness.backend, "adapter_command",
+                harness.backend,
+                "adapter_command",
                 return_value={"name": "example", "version": "v1"},
             ) as command:
                 status, _, _ = harness.request(
-                    "POST", "/v1/adapters",
+                    "POST",
+                    "/v1/adapters",
                     {"name": "example", "path": "adapter"},
                 )
                 self.assertEqual(status, 401)
                 for path in ("../outside", "escape", str(outside), "missing"):
                     status, _, _ = harness.request(
-                        "POST", "/v1/adapters",
-                        {"name": "example", "path": path}, headers,
+                        "POST",
+                        "/v1/adapters",
+                        {"name": "example", "path": path},
+                        headers,
                     )
                     self.assertEqual(status, 400, path)
                 status, _, _ = harness.request(
-                    "POST", "/v1/adapters",
-                    {"name": "base", "path": "adapter"}, headers,
+                    "POST",
+                    "/v1/adapters",
+                    {"name": "base", "path": "adapter"},
+                    headers,
                 )
                 self.assertEqual(status, 400)
                 command.assert_not_called()
                 status, _, payload = harness.request(
-                    "POST", "/v1/adapters",
-                    {"name": "example", "path": "adapter"}, headers,
+                    "POST",
+                    "/v1/adapters",
+                    {"name": "example", "path": "adapter"},
+                    headers,
                 )
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(payload)["version"], "v1")
@@ -259,7 +282,10 @@ class AdapterManagementTests(HarnessTestCase):
                 nonlocal current
                 if operation == AdapterCommandKind.REGISTER:
                     pending[lease] = "replacement"
-                    return {"first_added_token": 100, "added_tokens": ["assistant to=self"]}
+                    return {
+                        "first_added_token": 100,
+                        "added_tokens": ["assistant to=self"],
+                    }
                 if operation == AdapterCommandKind.ABORT:
                     pending.pop(lease)
                     return {}
@@ -269,11 +295,21 @@ class AdapterManagementTests(HarnessTestCase):
                 self.fail(operation)
 
             body = {"name": "example", "path": "adapter"}
-            with mock.patch.object(harness.backend, "adapter_command", side_effect=command), \
-                 mock.patch.object(harness.app, "for_adapter_tokens", side_effect=[ValueError("header encoding"), harness.app]):
+            with (
+                mock.patch.object(
+                    harness.backend, "adapter_command", side_effect=command
+                ),
+                mock.patch.object(
+                    harness.app,
+                    "for_adapter_tokens",
+                    side_effect=[ValueError("header encoding"), harness.app],
+                ),
+            ):
                 status, _, payload = harness.request("POST", "/v1/adapters", body)
                 self.assertEqual(status, 400)
-                self.assertIn("header encoding", json.loads(payload)["error"]["message"])
+                self.assertIn(
+                    "header encoding", json.loads(payload)["error"]["message"]
+                )
                 self.assertEqual((current, pending), ("initial", {}))
                 status, _, payload = harness.request("POST", "/v1/adapters", body)
                 self.assertEqual(status, 200)
@@ -285,11 +321,19 @@ class AdapterManagementTests(HarnessTestCase):
         harness = self.harness(runtime)
         with tempfile.TemporaryDirectory() as directory:
             harness.server.lora_root = Path(directory).resolve()
-            with mock.patch.object(runtime, "adapter_command", side_effect=TimeoutError, create=True):
-                connection = http.client.HTTPConnection(*harness.server.server_address, timeout=3)
+            with mock.patch.object(
+                runtime, "adapter_command", side_effect=TimeoutError, create=True
+            ):
+                connection = http.client.HTTPConnection(
+                    *harness.server.server_address, timeout=3
+                )
                 self.addCleanup(connection.close)
-                connection.request("POST", "/v1/adapters/unload", json.dumps({"name": "example"}),
-                                   {"Content-Type": "application/json"})
+                connection.request(
+                    "POST",
+                    "/v1/adapters/unload",
+                    json.dumps({"name": "example"}),
+                    {"Content-Type": "application/json"},
+                )
                 response = connection.getresponse()
                 payload = json.loads(response.read())
         self.assertEqual(response.status, 503)

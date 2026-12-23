@@ -22,26 +22,42 @@ class ChatCountTokensTest(HarnessTestCase):
     def test_pinned_counts_match_generation_with_an_added_word(self):
         tokenizer = trained_tokenizer()
         tokenizer.chat_template = FakeTokenizer.chat_template
-        tokenizer.add_special_tokens({
-            "eos_token": "<|endoftext|>",
-            "additional_special_tokens": [QWEN.think_close, QWEN.call_syntax.call_tag],
-        })
+        tokenizer.add_special_tokens(
+            {
+                "eos_token": "<|endoftext|>",
+                "additional_special_tokens": [
+                    QWEN.think_close,
+                    QWEN.call_syntax.call_tag,
+                ],
+            }
+        )
         chat_format = replace(
-            QWEN, think_end_id=tokenizer.convert_tokens_to_ids(QWEN.think_close),
+            QWEN,
+            think_end_id=tokenizer.convert_tokens_to_ids(QWEN.think_close),
             call_open_id=tokenizer.convert_tokens_to_ids(QWEN.call_syntax.call_tag),
         )
         runtime = FakeRuntime()
-        harness = self.harness(runtime, tokenizer=tokenizer, chat_format=chat_format,
-                               max_context=2048, vision=False)
+        harness = self.harness(
+            runtime,
+            tokenizer=tokenizer,
+            chat_format=chat_format,
+            max_context=2048,
+            vision=False,
+        )
         runtime.capabilities = replace(
-            runtime.capabilities, vocabulary_size=512,
-            stop_token_ids=tuple(tokenizer.convert_tokens_to_ids(t) for t in QWEN.stop_tokens),
+            runtime.capabilities,
+            vocabulary_size=512,
+            stop_token_ids=tuple(
+                tokenizer.convert_tokens_to_ids(t) for t in QWEN.stop_tokens
+            ),
         )
         pin = {"first_added_token": len(tokenizer), "added_tokens": ["adapterword"]}
         for path in ("/v1/chat/completions", "/v1/messages"):
             harness.server.startup_adapter = path == "/v1/messages"
             runtime.adapter_replies.extend([pin, {}, pin, {}])
-            body = chat_body(messages=[{"role": "user", "content": "adapterword"}], max_tokens=2)
+            body = chat_body(
+                messages=[{"role": "user", "content": "adapterword"}], max_tokens=2
+            )
             if not harness.server.startup_adapter:
                 body["lora_adapter"] = "example"
             status, _, payload = harness.request("POST", path + "/count_tokens", body)
@@ -52,7 +68,9 @@ class ChatCountTokensTest(HarnessTestCase):
             prompt = runtime.requests[-1].frame.prompt_tokens
             self.assertIn(len(tokenizer), prompt)
             self.assertEqual(count, len(prompt))
-            status, _, payload = harness.request("POST", path + "/count_tokens", dict(body, lora_adapter="base"))
+            status, _, payload = harness.request(
+                "POST", path + "/count_tokens", dict(body, lora_adapter="base")
+            )
             self.assertEqual(status, 200, payload)
             self.assertGreater(json.loads(payload)["input_tokens"], count)
 

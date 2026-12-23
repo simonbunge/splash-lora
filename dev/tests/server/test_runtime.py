@@ -1572,7 +1572,9 @@ class RuntimeTests(unittest.TestCase):
         )
         self.addCleanup(runtime.close)
         before = time.time_ns() // 1000
-        runtime.adapter_command(wire.AdapterCommandKind.REGISTER, "test", "/adapter", timeout=1)
+        runtime.adapter_command(
+            wire.AdapterCommandKind.REGISTER, "test", "/adapter", timeout=1
+        )
         after = time.time_ns() // 1000
         sent = factory.processes[0].stdin.messages(wire.AdapterCommandFrame)[0]
         self.assertGreaterEqual(sent.deadline_unix_micros, before)

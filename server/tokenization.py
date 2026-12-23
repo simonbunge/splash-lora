@@ -265,7 +265,16 @@ class PromptTokenizer:
     # CPython stores each of a text that holds any past U+FFFF, as an emoji.
     BYTES_PER_TOKEN = 24
 
-    def __init__(self, tokenizer, marker, max_context, lanes, *, quote_literals=(), ordinary_tokens=()):
+    def __init__(
+        self,
+        tokenizer,
+        marker,
+        max_context,
+        lanes,
+        *,
+        quote_literals=(),
+        ordinary_tokens=(),
+    ):
         ordinary_tokens = frozenset(ordinary_tokens)
         self.tokenizer = tokenizer
         self.marker = marker
@@ -281,11 +290,14 @@ class PromptTokenizer:
             for token in backend.get_added_tokens_decoder().values()
             if token.content not in ordinary_tokens
         )
-        self._segmentable = not ordinary_tokens and self.literal and _segmentable(backend, self.added)
+        self._segmentable = (
+            not ordinary_tokens and self.literal and _segmentable(backend, self.added)
+        )
         # The marker is a boundary where it is one added token and no other
         # holds it.
         self.enabled = [
-            token.content for token in backend.get_added_tokens_decoder().values()
+            token.content
+            for token in backend.get_added_tokens_decoder().values()
             if marker in token.content
         ] == [marker]
         self.marker_id = self.added[marker] if self.enabled else None
@@ -316,7 +328,8 @@ class PromptTokenizer:
                 # ordinary adapter tokens must still encode in client text.
                 plain = json.loads(backend.to_str())
                 plain["added_tokens"] = [
-                    token for token in plain["added_tokens"]
+                    token
+                    for token in plain["added_tokens"]
                     if token["content"] in ordinary_tokens
                 ]
                 self._plain = Tokenizer.from_str(json.dumps(plain))
@@ -425,6 +438,7 @@ class PromptTokenizer:
             return self.raw_ids(text)
         parts = self._tokens.split(text)
         plain = self._plain_ids([unquoted(part) for part in parts[::2]])
+
         def plain_ids(ids):
             if self._ordinary_ids:
                 return [self._ordinary_ids.get(token, token) for token in ids]

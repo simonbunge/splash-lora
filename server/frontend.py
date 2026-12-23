@@ -257,7 +257,10 @@ class _AdapterFrontendMixin:
 
     def __setattr__(self, name, value):
         if name in {
-            "_base", "tokenizer", "prompt_tokenizer", "constraint_factory",
+            "_base",
+            "tokenizer",
+            "prompt_tokenizer",
+            "constraint_factory",
             "turn_openings",
         }:
             object.__setattr__(self, name, value)
@@ -413,8 +416,12 @@ class Frontend:
             tokenizer = copy.deepcopy(self.tokenizer)
             added = [
                 AddedToken(
-                    text, single_word=False, lstrip=False, rstrip=False,
-                    normalized=True, special=False,
+                    text,
+                    single_word=False,
+                    lstrip=False,
+                    rstrip=False,
+                    normalized=True,
+                    special=False,
                 )
                 for text in tokens
             ]
@@ -429,15 +436,20 @@ class Frontend:
             validate_tokenizer(tokenizer, self.chat_format, tokens)
             check_capabilities(tokenizer, self.chat_format, ready)
             prompt_tokenizer = PromptTokenizer(
-                tokenizer, self.chat_format.message_boundary,
-                ready.max_context_tokens, ready.max_concurrent_requests,
-                quote_literals=self.chat_format.quote_literals, ordinary_tokens=tokens,
+                tokenizer,
+                self.chat_format.message_boundary,
+                ready.max_context_tokens,
+                ready.max_concurrent_requests,
+                quote_literals=self.chat_format.quote_literals,
+                ordinary_tokens=tokens,
             )
             table = ConstraintFactory.table(
                 tokenizer, self.chat_format, ready.vocabulary_size
             )
             view = _AdapterFrontend(
-                self, tokenizer, prompt_tokenizer,
+                self,
+                tokenizer,
+                prompt_tokenizer,
                 ConstraintFactory(table, ready),
             )
             self._adapter_views[key] = view

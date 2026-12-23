@@ -28,7 +28,14 @@ from urllib.parse import unquote
 from install import assembly, hub
 from install.models import ModelError
 
-from . import dialects, json_codec, request_fields, serve_options, serve_record, unix_socket
+from . import (
+    dialects,
+    json_codec,
+    request_fields,
+    serve_options,
+    serve_record,
+    unix_socket,
+)
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
@@ -80,11 +87,11 @@ from .output import (
     validate_response_content,
 )
 from .protocol import (
-    AdapterCommandKind,
     LEAST_GPU_SHARE_PERCENT,
     MAX_ADAPTER_NAME_BYTES,
     MAX_ADAPTER_PATH_BYTES,
     MAX_IMAGE_SPANS,
+    AdapterCommandKind,
 )
 from .thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
 from .tokenization import load_tokenizer
@@ -611,7 +618,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
         return root
 
     def _adapter_command(self, operation, name="", path="", lease=0):
-        result = self.app.backend.adapter_command(operation, name, path, timeout=30.0, lease=lease)
+        result = self.app.backend.adapter_command(
+            operation, name, path, timeout=30.0, lease=lease
+        )
         if "error" in result:
             raise APIError(400, str(result["error"]))
         return result
@@ -637,7 +646,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
         try:
             resolved = (root / relative).resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
-            raise APIError(400, "adapter path must name an existing directory") from None
+            raise APIError(
+                400, "adapter path must name an existing directory"
+            ) from None
         if not resolved.is_relative_to(root) or not resolved.is_dir():
             raise APIError(400, "adapter path must name a directory under --lora-root")
         try:
@@ -649,18 +660,24 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # Only an extended tokenizer needs a second round trip. The engine
         # holds the exact prepared version, leaving the old alias selectable.
         validation = secrets.randbits(64) or 1
-        result = self._adapter_command(AdapterCommandKind.REGISTER, name, str(resolved), validation)
+        result = self._adapter_command(
+            AdapterCommandKind.REGISTER, name, str(resolved), validation
+        )
         if result.get("added_tokens"):
             validated = False
             try:
                 self.app.for_adapter_tokens(result)
                 validated = True
             except (ValueError, RuntimeError) as error:
-                raise APIError(400, f"incompatible adapter tokenizer: {error}") from error
+                raise APIError(
+                    400, f"incompatible adapter tokenizer: {error}"
+                ) from error
             finally:
                 if not validated:
                     try:
-                        self.app.backend.adapter_command(AdapterCommandKind.ABORT, lease=validation)
+                        self.app.backend.adapter_command(
+                            AdapterCommandKind.ABORT, lease=validation
+                        )
                     except (APIError, ConnectionResetError):
                         # The pending version also expires at its original deadline.
                         pass
@@ -671,7 +688,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def _adapter_name(body):
         name = body.get("name")
         if not isinstance(name, str) or not name or name == "base" or "\x00" in name:
-            raise APIError(400, "name must be a non-empty adapter alias other than base")
+            raise APIError(
+                400, "name must be a non-empty adapter alias other than base"
+            )
         try:
             encoded = name.encode("utf-8")
         except UnicodeEncodeError:
@@ -684,7 +703,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._adapter_root()
         if set(body) != {"name"}:
             raise APIError(400, "name is required")
-        self.send_json(200, self._adapter_command(AdapterCommandKind.UNLOAD, self._adapter_name(body)))
+        self.send_json(
+            200,
+            self._adapter_command(AdapterCommandKind.UNLOAD, self._adapter_name(body)),
+        )
 
     def _get_metrics(self):
         self._send(
@@ -763,8 +785,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # Hold the appropriate ingress slot through body parsing and the
         # complete response, including slow uploads and readers.
         admission = (
-            self.server.adapter_controls if route.adapter_control else
-            self.server.token_counts if route.prompt_only else self.server.requests
+            self.server.adapter_controls
+            if route.adapter_control
+            else self.server.token_counts
+            if route.prompt_only
+            else self.server.requests
         )
         if not admission.acquire():
             self.safe_error(
@@ -805,7 +830,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 if self._adapter_lease:
                     try:
                         self.server.app.backend.adapter_command(
-                            AdapterCommandKind.RELEASE, timeout=5.0,
+                            AdapterCommandKind.RELEASE,
+                            timeout=5.0,
                             lease=self._adapter_lease,
                         )
                     except (APIError, ConnectionResetError):
@@ -822,7 +848,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 # freeing it returns the input it retains.
                 self._submitted = None
                 admission.release()
-                self.app.latencies.observe("http_request", time.monotonic() - started_at)
+                self.app.latencies.observe(
+                    "http_request", time.monotonic() - started_at
+                )
 
     def _serve(self, route, started_at):
         """Read the request and serve it: answer it, or prepare the
@@ -845,12 +873,16 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 remaining = remaining_request_time(deadline)
                 expiry = (
                     min(0xFFFFFFFFFFFFFFFF, int((time.time() + remaining) * 1_000_000))
-                    if math.isfinite(remaining) else 0xFFFFFFFFFFFFFFFF
+                    if math.isfinite(remaining)
+                    else 0xFFFFFFFFFFFFFFFF
                 )
                 self._adapter_lease = secrets.randbits(64) or 1
                 result = self.server.app.backend.adapter_command(
-                    AdapterCommandKind.PIN, adapter, timeout=min(30.0, remaining),
-                    lease=self._adapter_lease, expiry_unix_micros=expiry,
+                    AdapterCommandKind.PIN,
+                    adapter,
+                    timeout=min(30.0, remaining),
+                    lease=self._adapter_lease,
+                    expiry_unix_micros=expiry,
                 )
                 if "error" in result:
                     # A definitive refusal created no lease. A duplicate ID
@@ -1221,7 +1253,9 @@ ROUTES = {
     ("GET", "/ready"): Route(FrontendHandler._get_ready, public=True),
     ("GET", "/status"): Route(FrontendHandler._get_status),
     ("GET", "/v1/adapters"): Route(FrontendHandler._get_adapters),
-    ("POST", "/v1/adapters"): Route(FrontendHandler._post_adapter, adapter_control=True),
+    ("POST", "/v1/adapters"): Route(
+        FrontendHandler._post_adapter, adapter_control=True
+    ),
     ("POST", "/v1/adapters/unload"): Route(
         FrontendHandler._post_adapter_unload, adapter_control=True
     ),
@@ -1235,25 +1269,36 @@ ROUTES = {
     ("GET", _MODEL_PATH): Route(
         FrontendHandler._get_model, request_id_header=dialects.scoring.REQUEST_ID_HEADER
     ),
-    ("POST", "/v1/chat/completions"): Route(dialects.openai.post_chat, adapter_selection=True),
+    ("POST", "/v1/chat/completions"): Route(
+        dialects.openai.post_chat, adapter_selection=True
+    ),
     ("POST", "/v1/chat/completions/count_tokens"): Route(
         dialects.openai.post_chat_count_tokens, prompt_only=True, adapter_selection=True
     ),
-    ("POST", "/v1/completions"): Route(dialects.openai.post_completion, adapter_selection=True),
+    ("POST", "/v1/completions"): Route(
+        dialects.openai.post_completion, adapter_selection=True
+    ),
     ("POST", "/v1/responses"): Route(dialects.responses.post, adapter_selection=True),
     ("POST", "/v1/messages"): Route(
-        dialects.anthropic.post_messages, dialects.anthropic.ERRORS, adapter_selection=True
+        dialects.anthropic.post_messages,
+        dialects.anthropic.ERRORS,
+        adapter_selection=True,
     ),
     ("POST", "/v1/messages/count_tokens"): Route(
         dialects.anthropic.post_count_tokens,
         dialects.anthropic.ERRORS,
-        prompt_only=True, adapter_selection=True,
+        prompt_only=True,
+        adapter_selection=True,
     ),
-    ("POST", "/tokenize"): Route(FrontendHandler._post_tokenize, prompt_only=True, adapter_selection=True),
+    ("POST", "/tokenize"): Route(
+        FrontendHandler._post_tokenize, prompt_only=True, adapter_selection=True
+    ),
     ("POST", "/apply-template"): Route(
         FrontendHandler._post_apply_template, prompt_only=True, adapter_selection=True
     ),
-    ("POST", "/v1/judgments"): Route(dialects.scoring.post_judgments, adapter_selection=True),
+    ("POST", "/v1/judgments"): Route(
+        dialects.scoring.post_judgments, adapter_selection=True
+    ),
     ("POST", "/v1/systemone"): Route(
         dialects.scoring.post_systemone,
         dialects.scoring.ERRORS,

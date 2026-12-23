@@ -41,8 +41,12 @@ def pinned_adapter(snapshot, folder):
     names = set(record)
     return (
         prefix + "adapter_config.json" in names
-        and any(name.startswith(prefix) and name.endswith(".safetensors") for name in names)
-        and all(name.startswith(prefix) and (snapshot / name).is_file() for name in names)
+        and any(
+            name.startswith(prefix) and name.endswith(".safetensors") for name in names
+        )
+        and all(
+            name.startswith(prefix) and (snapshot / name).is_file() for name in names
+        )
     )
 
 
@@ -125,15 +129,20 @@ def _files(repo, kind, prefix):
         if config not in repo.files:
             raise models.ModelError(f"{repo.name} lacks PEFT LoRA files: {config}")
         names = {
-            name[len(prefix):] for name in repo.files
-            if name.startswith(prefix) and "/" not in name[len(prefix):]
+            name[len(prefix) :]
+            for name in repo.files
+            if name.startswith(prefix) and "/" not in name[len(prefix) :]
         }
         if not any(name.endswith(".safetensors") for name in names):
-            raise models.ModelError(f"{repo.name} lacks adapter_model.safetensors or adapter weight shards")
+            raise models.ModelError(
+                f"{repo.name} lacks adapter_model.safetensors or adapter weight shards"
+            )
         if models.read_json(repo.file(config)).get("peft_type") != "LORA":
             raise models.ModelError(f"{repo.name} is not a PEFT LoRA adapter")
         selected = assembly.lora_names(names, lambda name: repo.file(prefix + name))
-        return config, {prefix + name for name in selected if name.endswith(".safetensors")}
+        return config, {
+            prefix + name for name in selected if name.endswith(".safetensors")
+        }
 
     config = "config.json"
     if models.read_json(repo.file(config)).get("architectures") != [
@@ -200,13 +209,17 @@ def _names(repo, kind, config, weights):
     if kind == "draft" and INDEX in repo.files:
         names.add(INDEX)
     elif kind == "lora":
-        prefix = config[:-len("adapter_config.json")]
+        prefix = config[: -len("adapter_config.json")]
         names |= {
-            name for name in repo.files
-            if name.startswith(prefix) and "/" not in name[len(prefix):]
-            and (name[len(prefix):] in assembly.LORA_SIDECARS
-                 or name[len(prefix):] == assembly.LORA_INDEX
-                 or name.endswith(".py"))
+            name
+            for name in repo.files
+            if name.startswith(prefix)
+            and "/" not in name[len(prefix) :]
+            and (
+                name[len(prefix) :] in assembly.LORA_SIDECARS
+                or name[len(prefix) :] == assembly.LORA_INDEX
+                or name.endswith(".py")
+            )
         }
     return names
 
@@ -281,7 +294,11 @@ def _resolve(name, kind, prefix):
                 hub._interruptible(_repair, repo, filename)
 
     try:
-        repair({config, prefix + assembly.LORA_INDEX} if kind == "lora" else {config, INDEX})
+        repair(
+            {config, prefix + assembly.LORA_INDEX}
+            if kind == "lora"
+            else {config, INDEX}
+        )
         config, weights = _files(repo, kind, prefix)
         repair(_names(repo, kind, config, weights))
         return repo, config, weights, record
