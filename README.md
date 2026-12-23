@@ -1,30 +1,81 @@
-> **Unofficial fork: Splash on M1/M2 Macs.**
-> Splash is built by [Inco](https://github.com/incoai/splash): the engine, the models and the draft
-> models are theirs. This fork only adds support for Apple7/8 GPUs (M1, M2), which upstream Splash
-> does not run on: a kernel policy for those GPUs and Metal kernels written for them.
-> This is a community port, not an official Inco release.
->
-> - **M1/M2:** this branch ports [Splash 1.8.1](docs/release-notes/1.8.1.md) to Apple7/8 GPUs.
->   Packaged builds are listed on [the fork’s releases page](https://github.com/paperniuk/splash/releases).
->   Models you already downloaded run from their folder with `--model-dir`.
-> - **Neural Engine prefill** runs on M1/M2 too: the 27B processes long prompts about 1.5x faster
->   on an M1 Max. `--disable-ane` keeps everything on the GPU.
-> - **Decode on an M1 Max** (27B MLX 4-bit): about 61 tok/s on a code prompt, 46-60 across code
->   and prose prompts; chat prose is slower than code because fewer draft tokens hit.
-> - **Contributors:** [@ghisguth](https://github.com/ghisguth) tested the port on
->   an M2 Max and contributed GGUF and MLX decode speedups; [@sady4850](https://github.com/sady4850)
->   contributed the faster long-context attention and Neural Engine prefill from 128 rows; [@abssoul](https://github.com/abssoul),
->   [@airiclenz](https://github.com/airiclenz) and [@UtmostMaker](https://github.com/UtmostMaker) contributed
->   MoE, scheduler and upstream 1.4.1 work.
-> - **M3 and newer:** use official Splash, `brew install incoai/tap/splash`.
-> - **M1/M2 problems:** open an issue here, not upstream.
->
-> If this port is useful to you, a star here helps, and please star
-> [the original Splash](https://github.com/incoai/splash) too: all of this is built on their work.
+# Splash with LoRA for M1 and M2
 
-# Splash
+Serve a coding adapter, a chat adapter and the original model from **one loaded
+copy of the base weights**. Each request chooses which to use. You can replace
+an adapter while a response is streaming without restarting Splash or changing
+that response.
 
-[![CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
+| Mac | LoRA fork | Based on |
+| --- | --- | --- |
+| M3 or newer | [simonbunge/splash-lora](https://github.com/simonbunge/splash-lora) | [Inco’s original Splash](https://github.com/incoai/splash) · 1.9.1 |
+| M1 or M2 | [simonbunge/splash-lora-m1](https://github.com/simonbunge/splash-lora-m1) **(this repo)** | [paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) · 1.9.1-m1 |
+
+This community fork combines the shared LoRA implementation with paperniuk’s
+Apple7/8 GPU port. Its Metal kernels apply each request’s adapter to both
+ordinary projections and routed experts on M1/M2. The adapter files, server,
+scheduler and REST API are the same as in the M3+ fork. You only need this
+checkout.
+
+## LoRA support
+
+- **Models:** Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B,
+  Qwen4-35B-A3B and Muse Glimmer 1.5-30B. Muse adapters affect the language
+  model, not its vision tower or DFlash assistant. The broader [model list](#models)
+  below describes Splash itself, not the scope of per-request LoRA.
+- **Adapters:** local PEFT directories with `adapter_config.json` and single-file
+  or sharded safetensors. Supported features include DoRA, rsLoRA, aLoRA,
+  expert projections, saved modules and trained token rows. Use an adapter
+  trained for the base you serve. See [compatibility and limits](docs/models.md#adapter-compatibility).
+- **Selection:** `--lora DIR` sets a startup default. `--lora-root DIR` enables
+  local registration, replacement and unload. A request can select one name,
+  use `"base"` to bypass the default, or omit `lora_adapter` for the default
+  (the original model if no startup adapter was specified).
+
+## Quick start
+
+Build **this checkout** on macOS 26.4+ with Xcode 26+, Python 3.12–3.14 and a
+[compatible Metal 4 toolchain](docs/README.md). Use `./splash` so you run the
+fork rather than an installed upstream CLI. From the repository root:
+
+```sh
+make -j4
+mkdir -p "$HOME/splash-adapters"
+./splash serve --model mlx-community/Qwen3.8-27B-4bit \
+  --lora-root "$HOME/splash-adapters"
+```
+
+Once Splash prints `Ready`, open another terminal on the same Mac. This example
+assumes a compatible adapter in `$HOME/splash-adapters/code-v1` and no API key.
+For two downloadable adapters and instructions for matching them to the base,
+follow [Serving multiple adapters](docs/models.md#serving-multiple-adapters).
+
+```sh
+api=http://127.0.0.1:8000/v1
+curl -sS "$api/adapters" -H 'Content-Type: application/json' \
+  -d '{"name":"coding","path":"code-v1"}'
+curl -sS "$api/chat/completions" -H 'Content-Type: application/json' \
+  -d '{"model":"mlx-community/Qwen3.8-27B-4bit","lora_adapter":"coding",
+       "messages":[{"role":"user","content":"Write a Python function to reverse a list."}]}'
+```
+
+To hot-swap, repeat the first POST with the same name and a different directory.
+A failed validation leaves the previous version in place. List versions with
+`GET /v1/adapters` or remove a name with `POST /v1/adapters/unload` and
+`{"name":"coding"}`. Requests already using that version keep it until they finish.
+
+Management is local only (loopback or Unix socket). Paths are relative to
+`--lora-root`; the API does not upload or download weights. If an API key is
+configured, send it as a bearer token. See [Adapter management](docs/api.md#adapter-management)
+for request fields, deadlines and errors.
+
+## About Splash
+
+The overview and installation links below describe the upstream projects.
+[paperniuk’s packaged builds](https://github.com/paperniuk/splash/releases) are for the original M1/M2 port.
+Inco’s desktop download and Homebrew package install upstream Splash, not
+this LoRA fork.
+
+[![Upstream CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)
 
@@ -38,7 +89,23 @@ and automatic memory management.
 Splash reuses cached prefixes across requests and conversations, even under
 memory pressure.
 
-## Quick start
+### M1/M2 port credits
+
+[paperniuk’s port](https://github.com/paperniuk/splash) adds GPU support for
+M1/M2, including Neural Engine prefill. Use `--disable-ane` for GPU-only
+execution or `--model-dir` to reuse downloaded models. The port reports about
+1.5× faster long-prompt processing with Neural Engine prefill on an M1 Max
+and about 61 tokens/s decoding a code prompt with the 27B MLX 4-bit model.
+These are the port’s measurements, not LoRA benchmarks.
+
+[@ghisguth](https://github.com/ghisguth) tested the port on an M2 Max and
+contributed GGUF and MLX decode speedups. [@sady4850](https://github.com/sady4850)
+contributed faster long-context attention and Neural Engine prefill from 128 rows.
+[@abssoul](https://github.com/abssoul), [@airiclenz](https://github.com/airiclenz)
+and [@UtmostMaker](https://github.com/UtmostMaker) contributed MoE, scheduler
+and upstream 1.4.1 work.
+
+### Upstream installation (M3 and newer, without this fork)
 
 [Download the Splash desktop app](https://github.com/incoai/splash/releases/latest/download/Splash.dmg)
 for an Apple M3 or newer on macOS 26.4 or later, open the disk image and drag
@@ -111,7 +178,10 @@ Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 - **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
   checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
   Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
-- **[LoRA](docs/models.md#lora-adapters)** · Add `--lora DIR` to apply a PEFT adapter without changing the base weights.
+- **[LoRA](docs/models.md#lora-adapters)** · Set a default PEFT adapter with `--lora DIR` or
+  [serve several adapters](docs/models.md#serving-multiple-adapters) with `--lora-root DIR`.
+  Choose one per request with `lora_adapter`. Replace it over the local API without reloading
+  the model or changing an answer already streaming. [M1 Max test cases](docs/validate.md#adapter-hot-swapping).
 - **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
   or DFlash2 draft from disk or Hugging Face.
 
@@ -217,14 +287,15 @@ The next-token comparison used BF16 KV and `--disable-ane`.
 
 Each supported model pairs a trained DFlash2 draft with Metal kernels for its
 shapes. The runtime, scheduler, cache, and API are shared. Weights are
-converted to the kernels' layouts as they load, with no copy on disk; kernels
-ship precompiled, with no Xcode or local tuning required.
+converted to the kernels' layouts as they load, with no copy on disk. Upstream
+packages ship precompiled kernels; the source build above compiles them locally.
 [How Splash works](https://inco.ai/blog/splash/)
 
 ## More
 
 - [What’s new in Splash 1.9.1](docs/release-notes/1.9.1.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
-- [Issues and feedback](https://github.com/incoai/splash/issues)
+- Report LoRA issues in this repository. For issues reproducible on unmodified
+  [Splash for M1/M2](https://github.com/paperniuk/splash/issues), use the port’s tracker.
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from
   llama.cpp; see [third-party notices](THIRD_PARTY_NOTICES). Model weights keep their own licenses.

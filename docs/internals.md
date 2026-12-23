@@ -1945,43 +1945,62 @@ bf16 intermediate.
 
 ### LoRA updates
 
-The [adapter loader](../runtime/model/LoraAdapter.cpp) packs the matrices of each
-[LoRA adapter](models.md#lora-adapters) in BF16. It distributes the module's
-scale between `A` and `B` and pads the rank to a multiple of 32. The GDN
-input packs `in_proj_b` and `in_proj_a` into one segment with their ranks
-combined. Muse Glimmer's attention input does the same for `q_proj` and
-its `self_attn.gate_proj`: their rows `[q | gate]` share one update, whether
-the image holds them as one segment or, for a GGUF that gives them two
-types, as two. For GGUF, the loader reorders the columns of the GDN output's
-`A` to match the model's value heads.
+[LoRA adapters](models.md#lora-adapters) run through the existing target,
+scheduler and memory governor, not a separate engine or merged base weights.
+The startup adapter is attached to the target; runtime registration prepares
+immutable versions beside it. The native runtime maps names to versions, and
+a request or internal tokenizer lease pins its selection. Replacing or
+unloading a name does not change a pinned request; the old version lives until
+its last owner releases it. Preparation and validation finish before a new
+version is published, so failure leaves the previous name in place. Identical
+content can share a resident version. See [adapter management](api.md#adapter-management)
+and the [multi-adapter walkthrough](models.md#serving-multiple-adapters).
 
-A module with an all-zero `A` or `B` contributes nothing. The loader still
-validates and hashes it, but leaves its projection on the base path if
-there are no other updates. An entirely inactive adapter retains no
-adapter buffer.
+Registration admits actual adapter allocations and reusable workspace through
+the memory governor, including scratch for gathered rows, projection sums and
+expert updates as needed. Workspace can grow for a new version and is released
+once no runtime adapter, lease, in-flight version or registration needs it.
+DoRA preparation needs resident base weights. The cache identity includes the
+immutable computation fingerprint, not the replaceable name. Activated LoRA
+also keys the position of the last invocation, where its update starts. Without
+an invocation it uses the explicit base key, so even two different inactive
+adapters can reuse the same base prefix. Distinct `cache_salt` values separate
+these requests too. The keys govern cached blocks and shared prefill.
 
-For an adapted linear projection, `LinearPlan::sums` keeps the base
-projection's tile and writes `W x` in FP32 without applying its epilogue.
-`lora::addUpdate` computes `t = A x` in BF16 scratch. A separate
-[`lora_tile` kernel](../runtime/metal/kernels/shared/lora.metal) reads
-`B` and `t` in BF16, accumulates their product in FP32 and adds it to
-`W x`. It then applies the residual or gated activation, if any, before
-rounding the result to BF16. The vocabulary head updates its FP32 logits
-in place, so it needs no extra buffer for the sums.
+Routed experts preserve the precision of F16 and F32 factors rather than
+rounding them to BF16. For ordinary linear projections the
+[loader](../runtime/model/LoraAdapter.cpp) packs factors in BF16,
+distributes the scale between `A` and `B`, and pads rank to a
+multiple of 32. GDN `in_proj_b` and `in_proj_a` share a segment with combined
+ranks. Muse Glimmer's query and attention gate share one update, with the gate
+rows after the query rows, even when a GGUF stores them in separate segments.
+GGUF GDN output `A` columns are reordered for the value heads. Zero
+factors are still validated and hashed but need no low-rank update. DoRA
+ratios, supported biases, saved modules and embeddings have their own paths;
+they are not simply merged into the base image.
 
-If either projection of a dense gate/up pair has an update, the two run
-in sequence and reuse the same scratch. An update to any dense FFN
-projection keeps the dense FFNs on the GPU. Other adapters leave the
-[Neural Engine split](#neural-engine-prefill) available.
+For an adapted linear projection, `LinearPlan::sums` writes base `W x` in
+FP32 before its epilogue. `lora::addUpdates` gathers owner rows when needed,
+computes `t = A x` in BF16 scratch, and a
+[`lora_tile` kernel](../runtime/metal/kernels/shared/lora.metal) adds `B t`
+to the FP32 sums before the residual or gated activation and final rounding.
+The head can update FP32 logits in place. Base and differently adapted rows
+can therefore run in the same command. Adapted gate/up projections run
+sequentially and reuse scratch.
 
-For a [supported shared expert](models.md#lora-adapters), only layers
-with an update run an additional dense FFN. It uses the same projection
-code as a dense model and reuses the combine destination for its output.
-Before combining experts, `lora_shared_output` replaces the original
-shared rows at the positions assigned by routing. The standard combine
-then applies the scalar gate exactly once. This repeats the base shared
-expert computation on those layers but keeps adapter logic out of
-routing, streaming and the expert kernels.
+For a supported shared expert, affected layers recompute its dense FFN and
+replace its routed shared rows before the normal combine applies the scalar
+gate. Routed-expert updates instead compute low-rank intermediates for the
+grouped expert rows and apply each owner's expert-specific update in the
+gate/up and down passes. Router and shared scalar projections use the ordinary
+linear update path. A dense FFN update or saved FFN replacement disables the
+[Neural Engine split](#neural-engine-prefill) for affected work; other
+updates need not disable it.
+
+On Apple7/8, the calibrated SIMD-group MMA path selects `lora_tile_mma`
+rather than `lora_tile`, and the corresponding MMA expert passes apply routed
+updates. These are hardware-specific implementations of the same update,
+not a separate adapter format or a bitwise-equivalence guarantee.
 
 ## Sparse attention
 
@@ -2132,8 +2151,9 @@ them.
 
 For dense targets, Splash can split each layer's FFN by intermediate
 channel (`runtime/ops/AneFfn.cpp`). Startup calibration finds the shortest
-prompt chunk that benefits from the split. If a [LoRA adapter](#lora-updates)
-changes any FFN projection, the GPU runs the entire FFN instead.
+prompt chunk that benefits from the split. A [LoRA update or saved
+replacement](#lora-updates) to a dense FFN projection keeps affected work's
+FFN on the GPU instead.
 
 When the split is active, the GPU runs the leading
 channels on its prefill kernels, its down projection reading a view of the
