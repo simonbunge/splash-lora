@@ -351,6 +351,17 @@ does not change the startup default. See the
 [walkthrough](models.md#serving-multiple-adapters) and
 [adapter management API](api.md#adapter-management).
 
+If registration reports `host memory reserve protected`, inspect
+`memory_governor.system_pressure`, `growth_allowed` and `host_headroom_bytes`
+in `/status`. A running base model can serve while the governor refuses new
+adapter allocations, even with room under the Metal budget. Retry once host
+pressure is normal and growth is allowed. On a model with streamed experts,
+leave more room at startup with a smaller `--expert-memory`. For example,
+on a 36 GiB M3 Max, `--expert-memory 4G --ple-memory 1G` allowed both
+[Qwen4 adapters](validate.md#real-adapter-pairs) to register when automatic
+sizing did not. This trades residency for more SSD reads; it does not change
+the governor's limits.
+
 Management routes require `--lora-root` and accept only loopback or UNIX
 socket clients, as well as the configured API key. A reverse proxy on the
 same host can appear as a loopback client: restrict access to management

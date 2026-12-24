@@ -4064,7 +4064,9 @@ Runtime::prepareRequestAdapter(const std::filesystem::path &path, const metal::A
           if (const auto admission = admit(bytes, [&] {
                 storage = impl_->backend.allocateBuffer(bytes, BufferStorage::Shared, label);
               }); !admission)
-            throw metal::MetalAllocationError("adapter weights exceed available memory", admission.failure);
+            throw metal::MetalAllocationError("adapter weights: " + std::to_string(bytes) + " bytes refused: " +
+                                                  metal::allocationFailureName(admission.failure),
+                                              admission.failure);
         }, true);
         return storage;
       },
@@ -4212,7 +4214,10 @@ Runtime::reserveAdapterWorkspace(const PreparedLoraAdapter *version, uint32_t sh
         if (storage == BufferStorage::Shared) std::memset(view.contents(), 0, bytes);
       }
     });
-    if (!admitted) throw metal::MetalAllocationError("adapter workspace exceeds available memory", admitted.failure);
+    if (!admitted)
+      throw metal::MetalAllocationError("adapter workspace: " + std::to_string(grow) + " bytes refused: " +
+                                            metal::allocationFailureName(admitted.failure),
+                                        admitted.failure);
     return pending;
   }
   return {};

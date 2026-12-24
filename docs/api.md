@@ -52,7 +52,10 @@ The list is sorted by name and contains registered aliases, not the startup
 adapter or base model. `version` identifies the prepared adapter contents.
 Registration replaces an existing name only after preparation succeeds,
 including validation of any added tokens against the serving tokenizer and
-chat format. Registration and unload have their own bounded capacity, so
+chat format. A memory refusal identifies the adapter weights or workspace,
+the requested bytes and the cause (engine budget, host memory reserve or
+Metal driver). This size is one reservation, not the whole adapter.
+Registration and unload have their own bounded capacity, so
 streams occupying every generation slot do not prevent an adapter change.
 Only one registration is prepared at a time; another registration, or an
 unload of its name while it is being prepared, is refused.
