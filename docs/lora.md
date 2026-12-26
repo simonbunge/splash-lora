@@ -11,9 +11,9 @@ Serve multiple PEFT adapters on one loaded base model. Each request can use the 
 ## LoRA server configuration
 
 `--lora DIR` loads a local PEFT adapter at startup for the Hub or local
-target. Requests that omit `lora_adapter` use it; without `--lora` they use
-the base model. A request can explicitly select `base` to bypass the startup
-adapter. The startup adapter does not require `--lora-root`. See
+target. Requests for the configured model use this default unless explicitly
+overridden; without `--lora` they use the base weights. The startup adapter
+does not require `--lora-root`. See
 [LoRA adapters](#lora-adapters) for supported files, targets and
 compatibility requirements.
 
@@ -160,8 +160,9 @@ post() {
 }
 post adapters '{"name":"coding","path":"swe"}'
 post adapters '{"name":"friendly","path":"cute"}'
-for name in base coding friendly; do
-  post chat/completions "{\"model\":\"mlx-community/Qwen3.8-27B-4bit\",\"lora_adapter\":\"$name\",
+curl -fsS "$url/v1/models" | jq -r '.data[].id'
+for name in mlx-community/Qwen3.8-27B-4bit coding friendly; do
+  post chat/completions "{\"model\":\"$name\",
     \"messages\":[{\"role\":\"user\",\"content\":\"Write a test for reversing a list.\"}],\"max_tokens\":128}"
 done
 post adapters '{"name":"coding","path":"cute"}'
@@ -180,8 +181,8 @@ follows the active update, not the name: an aLoRA adapter without its
 invocation can reuse base prompts. Use different `cache_salt` values to
 isolate otherwise identical requests. Unload removes the name for subsequent requests;
 register again to reload it. On generation and scoring requests,
-`"lora_adapter":"base"` opts out of all adapters. Leaving the field out
-uses the startup default.
+choose the registered name in your client's model picker or send it as `model`.
+With the configured model ID, `"lora_adapter":"base"` bypasses a startup adapter.
 
 Adapter registration and unload have a 30-second command deadline. If a
 mutation returns `adapter_outcome_unknown`, or its connection is lost before
@@ -217,12 +218,22 @@ Only one registration is prepared at a time; another registration, or an
 unload of its name while it is being prepared, is refused.
 
 Both POST bodies must contain exactly the fields shown and be JSON. A name
-must be nonempty, valid UTF-8, at most 128 bytes, contain no NUL, and not be
-`base`. `path` must be a nonempty relative path to an existing directory
+must be a valid served model ID (for example, `coding` or `team/coding`), at
+most 128 UTF-8 bytes. Whitespace, control characters, `\`, `%`, `?`, `#` and
+empty, `.` or `..` path components are not allowed. `base` is reserved.
+`path` must be a nonempty relative path to an existing directory
 under `--lora-root`; symlinks are resolved and may not escape the root.
 The resolved UTF-8 path is limited to 4096 bytes. Adapter compatibility,
 memory and registry capacity also limit what can be registered.
 
+For standard clients, register a name such as `coding` and use it as the model
+ID. `GET /v1/models` lists it; `GET /v1/models/coding` describes it. Send
+`"model":"coding"` without any extra fields. Registration cannot shadow a
+configured model ID or alias. Unload removes the ID from discovery; a new
+request for it returns 404 `model_not_found`, not a base-model response.
+Selecting two different adapters via `model` and `lora_adapter` is an error (400).
+
+For clients using a configured model ID, the explicit selector remains available.
 Send `lora_adapter` as a top-level string on Chat Completions, text
 Completions, Responses, Messages, both count-tokens endpoints, `/tokenize`,
 `/apply-template`, `/v1/judgments` and `/v1/systemone`. A registered name

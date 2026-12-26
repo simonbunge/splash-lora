@@ -61,7 +61,7 @@ from .errors import (
     field_error,
     remaining_request_time,
 )
-from .frontend import Frontend
+from .frontend import Frontend, RequestModelFrontend
 from .http_security import (
     OriginRefused,
     RefusedOriginLog,
@@ -319,6 +319,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
         return path_errors(self.route)
 
     def end_headers(self):
+        if (
+            self.command in ("GET", "HEAD")
+            and self.server.lora_root is not None
+            and (self.route == "/v1/models" or _MODEL_PATH.fullmatch(self.route))
+        ):
+            self.send_header("Cache-Control", "no-store")
         # Browsers hide a cross-origin response, errors included, unless it names the
         # page's origin; CORS also hides the retry and authentication hints by default.
         if self._allow_origin is not None:
@@ -550,6 +556,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if set(body) != {"name", "path"}:
             raise APIError(400, "name and path are required")
         name = self._adapter_name(body)
+        if name in self.app.model_names:
+            raise APIError(400, "adapter alias conflicts with a served model ID")
+        try:
+            serve_options.parse_served_model_name(name)
+        except argparse.ArgumentTypeError as error:
+            raise APIError(400, str(error)) from None
         path = body["path"]
         if not isinstance(path, str) or not path or "\x00" in path:
             raise APIError(400, "path must be a non-empty relative path")
@@ -628,7 +640,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
             "text/plain; version=0.0.4; charset=utf-8",
         )
 
-    def _models(self):
+    def _models(self, *, include_adapters=True):
+        names = dict.fromkeys(self.app.model_names)
+        if include_adapters and self.server.lora_root is not None:
+            aliases = self._adapter_command(AdapterCommandKind.LIST)["adapters"]
+            names.update(dict.fromkeys(entry["name"] for entry in aliases))
         return [
             {
                 "id": name,
@@ -647,7 +663,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                     else {}
                 ),
             }
-            for name in self.app.model_names
+            for name in names
         ]
 
     def _limits(self):
@@ -665,22 +681,36 @@ class FrontendHandler(BaseHTTPRequestHandler):
         }
 
     def _get_models(self):
-        models = self._models()
-        self.send_json(
-            200,
-            {
-                "object": "list",
-                "data": models,
-                "models": dialects.scoring.typed_models(models),
-            },
-        )
+        try:
+            models = self._models()
+            self.send_json(
+                200,
+                {
+                    "object": "list",
+                    "data": models,
+                    "models": dialects.scoring.typed_models(models),
+                },
+            )
+        except APIError as error:
+            self.safe_error(error)
 
     def _get_model(self, name):
-        model = next((item for item in self._models() if item["id"] == name), None)
-        if model is None:
-            self.safe_error(APIError(404, "model not found", "model_not_found"))
-        else:
+        try:
+            model = next(
+                (
+                    item
+                    for item in self._models(
+                        include_adapters=name not in self.app.model_names
+                    )
+                    if item["id"] == name
+                ),
+                None,
+            )
+            if model is None:
+                raise APIError(404, "model not found", "model_not_found")
             self.send_json(200, model)
+        except APIError as error:
+            self.safe_error(error)
 
     def do_POST(self):
         started_at = time.monotonic()
@@ -779,6 +809,22 @@ class FrontendHandler(BaseHTTPRequestHandler):
         deadline = self.app.request_deadline(body, started_at)
         if route.adapter_selection:
             adapter = request_fields.lora_adapter(body)
+            model = body.get("model")
+            selected_model = None
+            if isinstance(model, str) and not self.server.app.accepts_model(model):
+                if model == "base" or self.server.lora_root is None:
+                    raise APIError(404, f"model {model} not found", "model_not_found")
+                try:
+                    request_fields.lora_adapter({"lora_adapter": model})
+                except APIError:
+                    raise APIError(
+                        404, f"model {model} not found", "model_not_found"
+                    ) from None
+                if adapter and adapter != model:
+                    raise APIError(
+                        400, "model and lora_adapter select different adapters"
+                    )
+                adapter = selected_model = model
             if adapter != "base" and (adapter or self.server.startup_adapter):
                 remaining = remaining_request_time(deadline)
                 expiry = (
@@ -804,9 +850,17 @@ class FrontendHandler(BaseHTTPRequestHandler):
                     # still belongs to its original request.
                     self._adapter_lease = 0
                     remaining_request_time(deadline)
+                    if selected_model is not None and str(result["error"]).startswith(
+                        "unknown adapter: "
+                    ):
+                        raise APIError(
+                            404, f"model {model} not found", "model_not_found"
+                        )
                     raise APIError(400, str(result["error"]))
                 self._adapter_version = result.get("version", "")
                 self._request_app = self.server.app.for_adapter_tokens(result)
+            if selected_model is not None:
+                self._request_app = RequestModelFrontend(self.app, selected_model)
         return route.handler(self, body, deadline)
 
     def _generate(self, job, respond, started_at):

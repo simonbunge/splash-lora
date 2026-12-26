@@ -9,8 +9,8 @@ served model ID or one of its [aliases](server.md#api-model-aliases), as `/v1/mo
 lists them; another name returns 404 `model_not_found`, which Messages, whose
 errors carry no code, answers as a `not_found_error`. Chat, text completion and
 Responses requests that omit it, or send it empty, get the served model;
-Messages requires it. Adapter aliases are selected separately, with
-`lora_adapter`, not `model` ([LoRA guide](lora.md#adapter-management)).
+Messages requires it. Registered [LoRA adapters](lora.md#adapter-management)
+also appear in `/v1/models`; select one by sending its name in `model`.
 
 ## Endpoints
 

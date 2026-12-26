@@ -221,6 +221,7 @@ class _AdapterFrontendMixin:
             "constraint_factory",
             "turn_openings",
             "call_opening",
+            "response_model",
         }:
             object.__setattr__(self, name, value)
         else:
@@ -1494,6 +1495,17 @@ class Frontend:
             public_id=secrets.token_hex(16),
             **fields,
         )
+
+
+class RequestModelFrontend(_AdapterFrontendMixin, Frontend):
+    """A request-local model identity over the selected tokenizer snapshot."""
+
+    def __init__(self, base, model):
+        self._base = base
+        self.response_model = model
+
+    def accepts_model(self, model):
+        return model == self.response_model or self._base.accepts_model(model)
 
 
 class _AdapterFrontend(_AdapterFrontendMixin, Frontend):
