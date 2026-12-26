@@ -18,21 +18,6 @@ the same loader and REST API, with different Metal kernels for Apple7/8 GPUs.
 Neither branch runs a second inference engine or merges adapters into the base
 weights. Follow the documentation on the branch for your Mac.
 
-## LoRA support
-
-- **Models:** Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B,
-  Qwen4-35B-A3B and Muse Glimmer 1.5-30B. Muse adapters affect the language
-  model, not its vision tower or DFlash assistant. The broader [model list](#models)
-  below describes Splash itself, not the scope of per-request LoRA.
-- **Adapters:** local PEFT directories with `adapter_config.json` and single-file
-  or sharded safetensors. Supported features include DoRA, rsLoRA, aLoRA,
-  expert projections, saved modules and trained token rows. Use an adapter
-  trained for the base you serve. See [compatibility and limits](docs/models.md#adapter-compatibility).
-- **Selection:** `--lora DIR` sets a startup default. `--lora-root DIR` enables
-  local registration, replacement and unload. A request can select one name,
-  use `"base"` to bypass the default, or omit `lora_adapter` for the default
-  (the original model if no startup adapter was specified).
-
 ## Quick start
 
 Build **this checkout** on macOS 26.4+ with Xcode 26+, Python 3.12–3.14 and a
@@ -48,29 +33,9 @@ mkdir -p "$HOME/splash-adapters"
   --lora-root "$HOME/splash-adapters"
 ```
 
-Once Splash prints `Ready`, open another terminal on the same Mac. This example
-assumes a compatible adapter in `$HOME/splash-adapters/code-v1` and no API key.
-For two downloadable adapters and instructions for matching them to the base,
-follow [Serving multiple adapters](docs/models.md#serving-multiple-adapters).
-
-```sh
-api=http://127.0.0.1:8000/v1
-curl -sS "$api/adapters" -H 'Content-Type: application/json' \
-  -d '{"name":"coding","path":"code-v1"}'
-curl -sS "$api/chat/completions" -H 'Content-Type: application/json' \
-  -d '{"model":"mlx-community/Qwen3.8-27B-4bit","lora_adapter":"coding",
-       "messages":[{"role":"user","content":"Write a Python function to reverse a list."}]}'
-```
-
-To hot-swap, repeat the first POST with the same name and a different directory.
-A failed validation leaves the previous version in place. List versions with
-`GET /v1/adapters` or remove a name with `POST /v1/adapters/unload` and
-`{"name":"coding"}`. Requests already using that version keep it until they finish.
-
-Management is local only (loopback or Unix socket). Paths are relative to
-`--lora-root`; the API does not upload or download weights. If an API key is
-configured, send it as a bearer token. See [Adapter management](docs/api.md#adapter-management)
-for request fields, deadlines and errors.
+Once Splash prints `Ready`, follow the [LoRA guide](docs/lora.md) to register
+compatible adapters, select them per request and replace them while serving.
+The guide covers compatibility, API details and a complete example.
 
 ## About Splash
 
@@ -164,10 +129,7 @@ Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 - **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
   checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
   Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
-- **[LoRA](docs/models.md#lora-adapters)** · Set a default PEFT adapter with `--lora DIR` or
-  [serve several adapters](docs/models.md#serving-multiple-adapters) with `--lora-root DIR`.
-  Choose one per request with `lora_adapter`. Replace it over the local API without reloading
-  the model or changing an answer already streaming.
+- **[LoRA](docs/lora.md)** · Select PEFT adapters per request and replace them without reloading the model.
 - **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
   or DFlash2 draft from disk or Hugging Face.
 

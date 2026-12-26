@@ -14,7 +14,7 @@ make -j4
 ```
 
 Run `./splash` from this checkout wherever the examples below use `splash`.
-For live switching, follow [Serving multiple adapters](models.md#serving-multiple-adapters)
+For live switching, follow [Serving multiple adapters](lora.md)
 to start with `--lora-root`. To update, stop the server, run `git pull --ff-only`
 and `make -j4` here, then restart it.
 
@@ -223,8 +223,8 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--model` | Required | The upstream model, `OWNER/REPO`, or a GGUF's `OWNER/REPO:VARIANT`; with `--model-dir`, the name the API reports. See [upstream model loading](models.md#upstream-model-loading). |
 | `--model-dir` | None | Prepare a local GGUF file or GGUF/MLX model directory without the Hub. See [local model files](models.md#local-model-files). |
 | `--mmproj` | None | A local GGUF target's vision projector; requires `--model-dir`. |
-| `--lora` | None | Local PEFT adapter directory applied by default at startup; see [LoRA server configuration](#lora-server-configuration). |
-| `--lora-root` | None | Existing local directory enabling live adapter management beneath it; see [LoRA server configuration](#lora-server-configuration). |
+| `--lora` | None | Local PEFT adapter directory applied by default at startup; see [LoRA server configuration](lora.md). |
+| `--lora-root` | None | Existing local directory enabling live adapter management beneath it; see [LoRA server configuration](lora.md). |
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
 | `--draft-model` | The family's released DFlash2 draft | A repository or local directory with compatible DFlash2 weights. Muse Glimmer also accepts Meta's packed INT4 assistant. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft repository's default branch | A draft branch, tag or commit; a 40-hex commit pins the draft ([Revisions](#revisions)). |
@@ -348,60 +348,6 @@ and INT8 KV of 6.9 KB a token past a floor of 85 MB a lane, its sliding
 layers' window ([memory and context](#memory-and-context)). Where their
 growing KV outruns the memory, a request is suspended and goes on once others
 end.
-
-### LoRA server configuration
-
-`--lora DIR` loads a local PEFT adapter at startup for the Hub or local
-target. Requests that omit `lora_adapter` use it; without `--lora` they use
-the base model. A request can explicitly select `base` to bypass the startup
-adapter. The startup adapter does not require `--lora-root`. See
-[LoRA adapters](models.md#lora-adapters) for supported files, targets and
-compatibility requirements.
-
-Start the server from the CLI, not the desktop app, to enable live management.
-`--lora-root DIRECTORY` enables registration, replacement, listing and
-unloading of named adapters without restarting the server or reloading the
-base model. The root must already exist and be a directory. Registration
-takes a relative path to an existing directory under that root; the resolved
-path, including any symlinks, must remain under the root. Paths refer to the
-server's filesystem, not the client's, and live management does not download
-adapters. The server process must be able to read their files. The special
-name `base` is reserved. A live name is selected explicitly per request; it
-does not change the startup default. See the
-[walkthrough](models.md#serving-multiple-adapters) and
-[adapter management API](api.md#adapter-management).
-
-If registration reports `host memory reserve protected`, inspect
-`memory_governor.system_pressure`, `growth_allowed` and `host_headroom_bytes`
-in `/status`. A running base model can serve while the governor refuses new
-adapter allocations, even with room under the Metal budget. Retry once host
-pressure is normal and growth is allowed. On a model with streamed experts,
-leave more room at startup with a smaller `--expert-memory`. For example,
-on a 36 GiB M3 Max, `--expert-memory 4G --ple-memory 1G` allowed both
-[Qwen4 adapters](validate.md#real-adapter-pairs) to register when automatic
-sizing did not. This trades residency for more SSD reads; it does not change
-the governor's limits.
-
-Management routes require `--lora-root` and accept only loopback or UNIX
-socket clients, as well as the configured API key. A reverse proxy on the
-same host can appear as a loopback client: restrict access to management
-routes at the proxy too. Generation clients permitted to use the API can
-select registered names. Treat the adapter root and its contents as trusted
-server-side inputs and restrict who can change them. Live registrations are
-held by the engine, not saved as server configuration; register them again
-after a server or engine restart. The startup adapter is loaded again at
-engine startup.
-
-If management returns 404, set `--lora-root` and restart the server; for
-403, connect locally or through the UNIX socket. For 401, check the API key.
-For a path error, check that the directory exists under the root after
-resolving symlinks and is readable by the server. For an adapter rejection,
-check the reported error and the [supported adapter requirements](models.md#lora-adapters)
-against the selected base. Registration is serialized: if it reports busy,
-wait for the other registration to finish before retrying. If a mutation
-returns `adapter_outcome_unknown` or its connection is lost, inspect the
-adapter list before retrying, since it may have completed. Unloading a name
-does not change requests already using its version.
 
 ### Prompts beside running requests
 

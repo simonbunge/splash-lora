@@ -10,7 +10,7 @@ lists them; another name returns 404 `model_not_found`, which Messages, whose
 errors carry no code, answers as a `not_found_error`. Chat, text completion and
 Responses requests that omit it, or send it empty, get the served model;
 Messages requires it. Adapter aliases are selected separately, with
-`lora_adapter`, not `model` ([adapter management](#adapter-management)).
+`lora_adapter`, not `model` ([LoRA guide](lora.md#adapter-management)).
 
 ## Endpoints
 
@@ -24,7 +24,7 @@ Messages requires it. Adapter aliases are selected separately, with
 | `POST /v1/messages/count_tokens` | A Messages request's prompt tokens, images included, as `{"input_tokens": N}`, without inference |
 | `POST /v1/chat/completions/count_tokens` | A Chat request's prompt tokens, images included, as `{"input_tokens": N}`, without inference |
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases, with the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_source_pixels`, `image_jpeg_source_pixels`, `image_aspect`, `pdf_bytes`, `pdf_pages`, as [images and PDFs](#images-and-pdfs) has them) and what reasoning efforts do ([default reasoning effort](server.md#default-reasoning-effort)) |
-| `GET`, `POST /v1/adapters`; `POST /v1/adapters/unload` | List, register or unload local LoRA adapters ([adapter management](#adapter-management)) |
+| `GET`, `POST /v1/adapters`; `POST /v1/adapters/unload` | List, register or unload local LoRA adapters ([LoRA guide](lora.md#adapter-management)) |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
 | `POST /v1/memory/release` | Gives the weights and the steps' scratch back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and the scratch and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
@@ -33,67 +33,6 @@ Messages requires it. Adapter aliases are selected separately, with
 | `GET /health` | 200 while the server answers, or 503 if a failed engine is overdue to exit; public |
 | `GET /ready` | 200 while the engine is ready and the server admits requests, else 503; public |
 | `GET /` | The chat page; public, and gone with `--no-webui` |
-
-## Adapter management
-
-Start with `--lora-root DIR` to enable these endpoints. They accept only
-loopback or Unix-socket clients and require the configured API key, if any.
-Registration reads an existing local PEFT adapter directory; it does not
-download one. See [serving multiple adapters](models.md#serving-multiple-adapters)
-for a walkthrough and [server options](server.md) for startup configuration.
-
-| Method and path | JSON body | 200 response |
-| --- | --- | --- |
-| `GET /v1/adapters` | None | `{"adapters":[{"name":"coding","version":"…"}]}` |
-| `POST /v1/adapters` | `{"name":"coding","path":"code-v1"}` | `{"name":"coding","version":"…"}` |
-| `POST /v1/adapters/unload` | `{"name":"coding"}` | `{"name":"coding","version":"…"}` for the removed version |
-
-The list is sorted by name and contains registered aliases, not the startup
-adapter or base model. `version` identifies the prepared adapter contents.
-Registration replaces an existing name only after preparation succeeds,
-including validation of any added tokens against the serving tokenizer and
-chat format. A memory refusal identifies the adapter weights or workspace,
-the requested bytes and the cause (engine budget, host memory reserve or
-Metal driver). This size is one reservation, not the whole adapter.
-Registration and unload have their own bounded capacity, so
-streams occupying every generation slot do not prevent an adapter change.
-Only one registration is prepared at a time; another registration, or an
-unload of its name while it is being prepared, is refused.
-
-Both POST bodies must contain exactly the fields shown and be JSON. A name
-must be nonempty, valid UTF-8, at most 128 bytes, contain no NUL, and not be
-`base`. `path` must be a nonempty relative path to an existing directory
-under `--lora-root`; symlinks are resolved and may not escape the root.
-The resolved UTF-8 path is limited to 4096 bytes. Adapter compatibility,
-memory and registry capacity also limit what can be registered.
-
-Send `lora_adapter` as a top-level string on Chat Completions, text
-Completions, Responses, Messages, both count-tokens endpoints, `/tokenize`,
-`/apply-template`, `/v1/judgments` and `/v1/systemone`. A registered name
-selects that version; `"base"` selects the base model even with a startup
-`--lora`. Omitted, `null` or empty selects the startup adapter, or the base
-model if none was configured. The selector is valid UTF-8, at most 128 bytes
-and contains no NUL. Prompt-only endpoints use the selected adapter's
-tokenizer additions; they do not run inference. Each Responses follow-up
-selects independently, including one using `previous_response_id`.
-
-Selection is pinned before request preparation. An in-flight request,
-including a stream, keeps its selected version through replacement or unload;
-subsequent requests select the published version, or fail if the name was
-unloaded. Cached prompts are separated by the computation actually used.
-An aLoRA request without its invocation sequence uses the base cache, even
-if it named an adapter. Use different `cache_salt` values to prevent reuse
-even for identical computations. See [LoRA updates](internals.md#lora-updates).
-
-Without `--lora-root`, management returns 404; a nonlocal client gets 403,
-and missing or invalid authentication gets 401 when enabled. Invalid bodies,
-paths, adapters, unknown names, busy registration and capacity refusals
-return 400. An unknown selector also returns 400 before streaming begins,
-in the endpoint's usual error format. Other server and engine errors follow
-[errors](#errors). Management commands have a 30-second deadline. A mutation
-can return 503 `adapter_outcome_unknown` without `Retry-After`, or lose its
-connection after committing: inspect `GET /v1/adapters` before retrying rather
-than blindly repeating it.
 
 ## Request fields
 

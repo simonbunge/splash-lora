@@ -282,9 +282,9 @@ Splash uses its usual DFlash2 draft. Its Metal kernels read the packed
 trellis weights alongside ordinary MLX layers. Routed experts can
 [stream from disk](server.md#streamed-experts) under the usual
 `--expert-memory` settings. The shared expert stays in memory. PLE table
-streaming is independent. LoRA can target ordinary projections on an oQh
-base, but not fused trellis experts or DoRA on trellis weights.
-Splash does not support oQh v1 checkpoints or oQh tensors whose input width is not a multiple of 64
+streaming is independent. See the [LoRA guide](lora.md#adapter-compatibility)
+for adapter limits on oQh bases. Splash does not support oQh v1 checkpoints
+or oQh tensors whose input width is not a multiple of 64
 of at least 128.
 
 An oQh projection rotates its input, and Splash rounds the rotated
@@ -2404,17 +2404,10 @@ every start.
 
 ## LoRA adapters
 
-`splash serve --lora DIR` applies one PEFT adapter to a Hub or local target.
-Pass a local directory containing `adapter_config.json` and
-`adapter_model.safetensors` or an adapter index and its safetensors shards.
-The [desktop app](package.md) can also fetch
-these files from Hugging Face. Use an adapter trained for the selected target.
-Splash checks `base_model_name_or_path` against the prepared model name or
-repository. A local training path does not identify a checkpoint by itself.
-If you have independently confirmed the adapter matches that base, place a
-`splash_base_binding.json` alongside the adapter with `target_model_sha256`
-set to the fingerprint reported for that prepared target **without an adapter**.
-This binding does not override graph or tokenizer compatibility checks.
+`splash serve --lora DIR` applies a local PEFT adapter to a Hub or local
+target. The [desktop app](package.md) can also fetch adapters from Hugging Face.
+Adapters can also be selected per request. See the [LoRA guide](lora.md#lora-adapters)
+for supported adapters, configuration and live switching.
 
 The app keeps a record of each downloaded adapter or draft by Hub commit.
 A complete download works offline. If a file goes missing or fails validation,
@@ -2423,210 +2416,6 @@ still points to the same commit for `main`, Splash repairs that commit,
 including `mask_embedding.safetensors` for drafts that supplied it. If the
 cached branch has moved, the new download can select another revision.
 A failed download leaves the current selection in place.
-
-```sh
-splash serve --model mlx-community/Qwen3.8-27B-4bit --offline \
-  --lora /models/my-adapter
-
-splash serve --model local/qwen-coder \
-  --model-dir /models/Qwen3.8-27B-4bit \
-  --lora /models/my-adapter
-```
-
-Splash leaves the base weights intact. For an ordinary LoRA projection it
-computes `W x + scale × B (A x)` at inference time.
-This preserves small corrections that could disappear if merged into
-quantized weights. The prepared model records the startup adapter's digest.
-Omit `--lora` to use the original model by default.
-
-### Serving multiple adapters
-
-Muse Glimmer 1.5-30B, Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B
-and Qwen4-35B-A3B support both startup and per-request adapters. For Muse
-Glimmer, select a PEFT adapter for the language model, not the vision tower
-or DFlash assistant. The assistant continues to use the original head.
-
-Use `--lora-root` to switch adapters without restarting Splash. One client can
-use the original model while others use different adapters. The server reads
-local directories; these requests do not upload weights. Management requires
-a loopback client or the server's Unix socket. See the [API reference](api.md#adapter-management)
-for authentication, responses and errors.
-
-This example uses the CLI from the checkout, the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli),
-`curl` and `jq`. It assumes the default local server without an API key. With
-an API key, send its bearer token on every call. In the first terminal, start
-with an empty adapter directory and **without** a startup adapter. The first
-start downloads the model and draft if needed.
-
-```sh
-mkdir -p "$HOME/splash-adapters/27b"
-./splash serve --model mlx-community/Qwen3.8-27B-4bit \
-  --revision 10c35caafbb80f7dc6a7a432cdd11af10a6d4818 --port 8000 \
-  --lora-root "$HOME/splash-adapters/27b"
-```
-
-In another terminal on the same Mac, download the PEFT files, not merged
-models or GGUF adapters. Use fresh directories so no files from a previous
-version remain.
-
-```sh
-cd "$HOME/splash-adapters/27b"
-hf download superqwen/qwen3.8-27b-swe-lora adapter_config.json adapter_model.safetensors \
-  --revision c26577ac18d6f0ba37d728aee6ca5fc1b6d5f09a --local-dir swe
-hf download wesjos/Qwen3.8-27B-CuteHuman-LoRA adapter_config.json adapter_model.safetensors \
-  --revision edd19281921cfce873277368bc1c6b233a57f21c --local-dir cute
-jq -r .base_model_name_or_path swe/adapter_config.json cute/adapter_config.json
-```
-
-Both configs name `Qwen/Qwen3.8-27B`, not the MLX repository. Confirm that
-this is the original checkpoint used for the [quantized target](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit/tree/10c35caafbb80f7dc6a7a432cdd11af10a6d4818).
-**Only after confirming that match**, bind the two local copies to this
-installation. The fingerprint identifies the prepared target, not the Hub
-revision. Never copy it from a different installation to clear an error.
-
-```sh
-url=http://127.0.0.1:8000
-curl -fsS "$url/status" | jq -e '.identity.kv | {target_model_sha256} |
-  select(.target_model_sha256 | test("^[0-9a-f]{64}$"))' > swe/splash_base_binding.json &&
-  cp swe/splash_base_binding.json cute/splash_base_binding.json
-```
-
-In the same terminal, register two names. Send the same prompt to each
-adapter and to the base model, then switch `coding` to the second adapter.
-
-```sh
-post() {
-  curl -sS --fail-with-body "$url/v1/$1" -H 'Content-Type: application/json' -d "$2"
-}
-post adapters '{"name":"coding","path":"swe"}'
-post adapters '{"name":"friendly","path":"cute"}'
-for name in base coding friendly; do
-  post chat/completions "{\"model\":\"mlx-community/Qwen3.8-27B-4bit\",\"lora_adapter\":\"$name\",
-    \"messages\":[{\"role\":\"user\",\"content\":\"Write a test for reversing a list.\"}],\"max_tokens\":128}"
-done
-post adapters '{"name":"coding","path":"cute"}'
-curl -fsS "$url/v1/adapters" | jq .
-post adapters/unload '{"name":"friendly"}'
-post adapters/unload '{"name":"coding"}'
-```
-
-At the list step, `coding` and `friendly` should now have the same `version`.
-Unloading `friendly` leaves `coding` usable. For more [tested adapter pairs
-and checks](validate.md#adapter-hot-swapping), see Validate.
-
-Paths are relative to `--lora-root`. Register the same name with another
-path to replace it. A request keeps the version selected when the engine
-pins it before tokenization, even after replacement or unload. Cache reuse
-follows the active update, not the name: an aLoRA adapter without its
-invocation can reuse base prompts. Use different `cache_salt` values to
-isolate otherwise identical requests. Unload removes the name for subsequent requests;
-register again to reload it. On generation and scoring requests,
-`"lora_adapter":"base"` opts out of all adapters. Leaving the field out
-uses the startup default.
-
-Adapter registration and unload have a 30-second command deadline. If a
-mutation returns `adapter_outcome_unknown`, or its connection is lost before
-a response, it may have completed just before the deadline. Inspect
-`GET /v1/adapters` before retrying. Splash prepares one registration at a
-time. Until it publishes a replacement, new requests still select the
-previous version of that name.
-
-### Adapter compatibility
-
-An ordinary linear LoRA module has one `.lora_A.weight` and one `.lora_B.weight`, F32, F16 or
-BF16, of the shapes its projection and rank require. After the optional
-`base_model.model.` prefix, both tensors must name the same module. A
-decoder module follows `layers.N.`, `model.layers.N.` or
-`model.language_model.layers.N.`, where `N` is the layer number. The head's
-whole name is `lm_head`.
-
-In `adapter_config.json`, `rank_pattern` overrides `r` and `alpha_pattern`
-overrides `lora_alpha` independently for each module. Ranks are integers
-from 1 to 256. Alpha and the scale (`alpha / r`, or `alpha / sqrt(r)` for
-rsLoRA) must be positive and finite. Each pattern key matches the module
-name after the optional prefix or a suffix starting after a dot, such as
-`linear_attn.out_proj`. Patterns are regular expressions; the first matching
-key in each map wins. A factor for a module excluded by `exclude_modules`
-is an error.
-
-Splash accepts the following modules. For example, the query projection
-on layer 3 is `layers.3.self_attn.q_proj`.
-
-| Component | Module prefix | Projection names |
-|---|---|---|
-| Attention | `self_attn.` | `q_proj`, `k_proj`, `v_proj`, `o_proj`; Muse Glimmer's `gate_proj` |
-| GDN | `linear_attn.` | `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj` |
-| Dense FFN | `mlp.` | `gate_proj`, `up_proj`, `down_proj` |
-| MoE shared expert | `mlp.shared_expert.` | `gate_proj`, `up_proj`, `down_proj` |
-| MoE routing | `mlp.` | `gate`, `shared_expert_gate` |
-| Attention indexer | `self_attn.indexer.` | `index_qk_proj` |
-| Per-layer embedding | `ple.` | `key_proj`, `value_proj` |
-| Hyper-connections | `attn_hyper_connection.`, `mlp_hyper_connection.` or final `hyper_connection_mixer.` | `input_mix_weight_down`, `input_mix_weight_up` |
-| MoE routed expert | `mlp.experts.N.` | `gate_proj`, `up_proj`, `down_proj` |
-| Vocabulary head | None | `lm_head` |
-| Token embedding | None | `embed_tokens` |
-
-Muse Glimmer keeps the attention's output gate in a module of its own,
-`self_attn.gate_proj`, beside the FFN's `mlp.gate_proj`. Splash tells the
-two apart by their prefix, so a name without one is refused. The Qwen
-families' `q_proj` holds that gate, and they take no `self_attn.gate_proj`.
-
-Shared expert updates require a non-looped, single-slice shared expert.
-Routed updates can target individual experts or packed PEFT parameters
-(`target_parameters`): packed `gate_up_proj`, `gate_proj`, `up_proj`, or `down_proj`.
-The expert number follows the model's logical expert, not its temporary memory slot.
-
-DoRA (`use_dora`) and trained B bias (`lora_bias`) cannot be combined.
-DoRA needs resident base weights; routed DoRA needs individually named
-experts. With `bias: "all"`, include the trained `linear_attn.dt_bias`
-for every recurrent layer. With `modules_to_save`, saved linear decoder
-projections, `lm_head` or `embed_tokens` replace those weights for the
-selected request. `trainable_token_indices` can replace existing embedding
-rows. An adapter can append ordinary tokens at consecutive unused IDs
-within the model's existing vocabulary capacity. Supply the tokenizer
-additions, the saved `lm_head`, and either the saved `embed_tokens` or
-trained rows for every added ID. Existing IDs, special tokens and templates
-must be unchanged. An aLoRA adapter cannot change the tokenizer.
-The server selects the adapter before tokenization and keeps that version
-through the last streamed token or score, even if its alias changes.
-An aLoRA adapter (`alora_invocation_tokens`) applies from the start of the
-last occurrence of its invocation sequence in the prompt. With no occurrence,
-the request runs on the base weights.
-
-Inkling 2, vision towers and multi-token prediction heads do not take LoRA
-updates. Unsupported settings such as `fan_in_fan_out`, or missing, duplicate
-or incompatible tensors, reject the whole adapter. A saved replacement and
-LoRA factors cannot both target the same linear projection. For
-`layers_to_transform`, saved factors must match the selected layers and
-any `layers_pattern`. A factor for an excluded module or parameter is refused.
-
-Splash applies the saved A and B matrices to the original base weights.
-It accepts boolean `init_lora_weights` values and the `gaussian`, `eva`,
-`orthogonal`, `mica` and `nora` initializers. For PiSSA, OLoRA, CorDA or
-LoftQ, export a standard LoRA update for the original base model before
-loading it. Editing the configuration alone does not convert the weights.
-
-An adapter trained on the unquantized model works with supported GGUF and
-MLX quantizations of that model. For Qwen4-35B-A3B, choose a GGUF or MLX
-affine checkpoint when using LoRA. [oQh v2](#oqh-v2) checkpoints cannot
-load an adapter, even one that targets only `lm_head`. A
-bundled `chat_template.jinja` must match the prepared target's file. Splash
-does not switch templates per adapter. A separate [custom chat template](#custom-chat-templates)
-selected with `--chat-template-file` changes rendering server-wide; it does
-not make a mismatched adapter template acceptable.
-
-The DFlash2 draft uses the original weights, including the original
-vocabulary head. The adapted target checks every proposal. If the adapter
-changes which tokens the target prefers, it may accept fewer draft tokens.
-
-If the adapter changes any dense FFN gate, up or down projection, Splash
-runs the dense FFNs on the GPU. Adapters that leave these projections
-unchanged can still use [Neural Engine prefill](internals.md#neural-engine-prefill).
-
-Splash pads adapter ranks to multiples of 32. Active adapters stay in memory
-when `--idle-release` or `POST /v1/memory/release` releases the base weights.
-See [LoRA updates](internals.md#lora-updates) for the compute and memory
-requirements.
 
 ## Splash packages
 

@@ -2134,57 +2134,7 @@ intermediate's lie in the bf16 one's place.
 
 ### LoRA updates
 
-[LoRA adapters](models.md#lora-adapters) run through the existing target,
-scheduler and memory governor, not a separate engine or merged base weights.
-The startup adapter is attached to the target; runtime registration prepares
-immutable versions beside it. The native runtime maps names to versions, and
-a request or internal tokenizer lease pins its selection. Replacing or
-unloading a name does not change a pinned request; the old version lives until
-its last owner releases it. Preparation and validation finish before a new
-version is published, so failure leaves the previous name in place. Identical
-content can share a resident version. See [adapter management](api.md#adapter-management)
-and the [multi-adapter walkthrough](models.md#serving-multiple-adapters).
-
-Registration admits actual adapter allocations and reusable workspace through
-the memory governor, including scratch for gathered rows, projection sums and
-expert updates as needed. Workspace can grow for a new version and is released
-once no runtime adapter, lease, in-flight version or registration needs it.
-DoRA preparation needs resident base weights. The cache identity includes the
-immutable computation fingerprint, not the replaceable name. Activated LoRA
-also keys the position of the last invocation, where its update starts. Without
-an invocation it uses the explicit base key, so even two different inactive
-adapters can reuse the same base prefix. Distinct `cache_salt` values separate
-these requests too. The keys govern cached blocks and shared prefill.
-
-Routed experts preserve the precision of F16 and F32 factors rather than
-rounding them to BF16. For ordinary linear projections the
-[loader](../runtime/model/LoraAdapter.cpp) packs factors in BF16,
-distributes the scale between `A` and `B`, and pads rank to a
-multiple of 32. GDN `in_proj_b` and `in_proj_a` share a segment with combined
-ranks. Muse Glimmer's query and attention gate share one update, with the gate
-rows after the query rows, even when a GGUF stores them in separate segments.
-GGUF GDN output `A` columns are reordered for the value heads. Zero
-factors are still validated and hashed but need no low-rank update. DoRA
-ratios, supported biases, saved modules and embeddings have their own paths;
-they are not simply merged into the base image.
-
-For an adapted linear projection, `LinearPlan::sums` writes base `W x` in
-FP32 before its epilogue. `lora::addUpdates` gathers owner rows when needed,
-computes `t = A x` in BF16 scratch, and a
-[`lora_tile` kernel](../runtime/metal/kernels/shared/lora.metal) adds `B t`
-to the FP32 sums before the residual or gated activation and final rounding.
-The head can update FP32 logits in place. Base and differently adapted rows
-can therefore run in the same command. Adapted gate/up projections run
-sequentially and reuse scratch.
-
-For a supported shared expert, affected layers recompute its dense FFN and
-replace its routed shared rows before the normal combine applies the scalar
-gate. Routed-expert updates instead compute low-rank intermediates for the
-grouped expert rows and apply each owner's expert-specific update in the
-gate/up and down passes. Router and shared scalar projections use the ordinary
-linear update path. A dense FFN update or saved FFN replacement disables the
-[Neural Engine split](#neural-engine-prefill) for affected work; other
-updates need not disable it.
+See [how the engine applies LoRA updates](lora.md#lora-updates).
 
 ## Sparse attention
 
