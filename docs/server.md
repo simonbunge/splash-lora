@@ -335,8 +335,9 @@ end.
 ### LoRA server configuration
 
 `--lora DIR` loads a local PEFT adapter at startup for the Hub or local
-target. Requests that omit `lora_adapter` use it; without `--lora` they use
-the base model. A request can explicitly select `base` to bypass the startup
+target. Requests for the configured model use that default; requests naming
+a registered adapter in `model` use that adapter instead. On the configured
+model, a request can set `"lora_adapter":"base"` to bypass the startup
 adapter. The startup adapter does not require `--lora-root`. See
 [LoRA adapters](models.md#lora-adapters) for supported files, targets and
 compatibility requirements.

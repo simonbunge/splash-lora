@@ -2384,8 +2384,9 @@ post() {
 }
 post adapters '{"name":"coding","path":"swe"}'
 post adapters '{"name":"friendly","path":"cute"}'
-for name in base coding friendly; do
-  post chat/completions "{\"model\":\"mlx-community/Qwen3.8-27B-4bit\",\"lora_adapter\":\"$name\",
+curl -fsS "$url/v1/models" | jq -r '.data[].id'
+for name in mlx-community/Qwen3.8-27B-4bit coding friendly; do
+  post chat/completions "{\"model\":\"$name\",
     \"messages\":[{\"role\":\"user\",\"content\":\"Write a test for reversing a list.\"}],\"max_tokens\":128}"
 done
 post adapters '{"name":"coding","path":"cute"}'
@@ -2405,8 +2406,8 @@ follows the active update, not the name: an aLoRA adapter without its
 invocation can reuse base prompts. Use different `cache_salt` values to
 isolate otherwise identical requests. Unload removes the name for subsequent requests;
 register again to reload it. On generation and scoring requests,
-`"lora_adapter":"base"` opts out of all adapters. Leaving the field out
-uses the startup default.
+select a registered name using `model`. With a configured model ID,
+`"lora_adapter":"base"` opts out of the startup adapter.
 
 Adapter registration and unload have a 30-second command deadline. If a
 mutation returns `adapter_outcome_unknown`, or its connection is lost before

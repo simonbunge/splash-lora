@@ -9,8 +9,8 @@ served model ID or one of its [aliases](server.md#api-model-aliases), as `/v1/mo
 lists them; another name returns 404 `model_not_found`, which Messages, whose
 errors carry no code, answers as a `not_found_error`. Chat, text completion and
 Responses requests that omit it, or send it empty, get the served model;
-Messages requires it. Adapter aliases are selected separately, with
-`lora_adapter`, not `model` ([adapter management](#adapter-management)).
+Messages requires it. Registered [LoRA adapters](#adapter-management) also
+appear in `/v1/models`; select one by sending its name in `model`.
 
 ## Endpoints
 
@@ -58,11 +58,20 @@ Only one registration is prepared at a time; another registration, or an
 unload of its name while it is being prepared, is refused.
 
 Both POST bodies must contain exactly the fields shown and be JSON. A name
-must be nonempty, valid UTF-8, at most 128 bytes, contain no NUL, and not be
-`base`. `path` must be a nonempty relative path to an existing directory
+must be a valid served model ID (for example, `coding` or `team/coding`), at
+most 128 UTF-8 bytes. Whitespace, control characters, `\`, `%`, `?`, `#` and
+empty, `.` or `..` path components are not allowed. `base` is reserved.
+`path` must be a nonempty relative path to an existing directory
 under `--lora-root`; symlinks are resolved and may not escape the root.
 The resolved UTF-8 path is limited to 4096 bytes. Adapter compatibility,
 memory and registry capacity also limit what can be registered.
+
+Standard clients can use a registered adapter name as the model ID. Discover
+it with `GET /v1/models`, inspect `GET /v1/models/{id}`, and send it in
+`model`. No custom field is needed. Names cannot shadow a configured model
+ID or alias. Unload removes the ID; new requests for it return 404
+`model_not_found`. Selecting two different adapters via `model` and `lora_adapter`
+is an error (400). For a configured model ID, the explicit selector still works:
 
 Send `lora_adapter` as a top-level string on Chat Completions, text
 Completions, Responses, Messages, both count-tokens endpoints, `/tokenize`,

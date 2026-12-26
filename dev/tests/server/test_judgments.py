@@ -3,6 +3,7 @@ import http.client
 import json
 import math
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -89,6 +90,51 @@ class BoundaryCountingTokenizer(CharTokenizer):
 
 
 class JudgmentTests(HarnessTestCase):
+    def test_scoring_model_id_pins_and_echoes(self):
+        runtime = FakeRuntime(*(Plan(logits=(1.5, -2.25)) for _ in range(3)))
+        harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
+        harness.server.lora_root = Path("/")
+        commands = []
+
+        def command(operation, name="", **kwargs):
+            commands.append((operation, name, kwargs["lease"]))
+            return (
+                {"version": "v1"} if operation == scoring.AdapterCommandKind.PIN else {}
+            )
+
+        systemone = {
+            "model": "example",
+            "state": "evidence",
+            "questions": {
+                "q": {
+                    "type": "choice",
+                    "criteria": {"yes": "supported", "no": "not supported"},
+                },
+                "r": {
+                    "type": "choice",
+                    "criteria": {"yes": "supported", "no": "not supported"},
+                },
+            },
+        }
+        with mock.patch.object(harness.backend, "adapter_command", side_effect=command):
+            for route, body in (
+                ("/v1/judgments", judgment_body(model="example")),
+                ("/v1/systemone", systemone),
+            ):
+                status, _, payload = harness.request_and_wait("POST", route, body)
+                self.assertEqual(status, 200, payload)
+                expected = {"id": "example"} if route == "/v1/judgments" else "example"
+                self.assertEqual(json.loads(payload)["model"], expected)
+        self.assertEqual(
+            [name for op, name, _ in commands if op == scoring.AdapterCommandKind.PIN],
+            ["example", "example"],
+        )
+        self.assertEqual(
+            runtime.requests[1].frame.adapter_lease,
+            runtime.requests[2].frame.adapter_lease,
+        )
+        self.assertNotEqual(runtime.requests[0].frame.adapter_lease, 0)
+
     def test_systemone_pins_adapter_across_replacement_and_releases(self):
         for fail in (False, True):
             jobs = [

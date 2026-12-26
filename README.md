@@ -29,9 +29,8 @@ checkout.
   expert projections, saved modules and trained token rows. Use an adapter
   trained for the base you serve. See [compatibility and limits](docs/models.md#adapter-compatibility).
 - **Selection:** `--lora DIR` sets a startup default. `--lora-root DIR` enables
-  local registration, replacement and unload. A request can select one name,
-  use `"base"` to bypass the default, or omit `lora_adapter` for the default
-  (the original model if no startup adapter was specified).
+  local registration, replacement and unload. Registered adapters appear in
+  `/v1/models`; select the adapter in your client's model picker.
 
 ## Quick start
 
@@ -58,7 +57,7 @@ api=http://127.0.0.1:8000/v1
 curl -sS "$api/adapters" -H 'Content-Type: application/json' \
   -d '{"name":"coding","path":"code-v1"}'
 curl -sS "$api/chat/completions" -H 'Content-Type: application/json' \
-  -d '{"model":"mlx-community/Qwen3.8-27B-4bit","lora_adapter":"coding",
+  -d '{"model":"coding",
        "messages":[{"role":"user","content":"Write a Python function to reverse a list."}]}'
 ```
 
@@ -183,7 +182,7 @@ Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
   Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
 - **[LoRA](docs/models.md#lora-adapters)** · Set a default PEFT adapter with `--lora DIR` or
   [serve several adapters](docs/models.md#serving-multiple-adapters) with `--lora-root DIR`.
-  Choose one per request with `lora_adapter`. Replace it over the local API without reloading
+  Choose the adapter as your client's model. Replace it over the local API without reloading
   the model or changing an answer already streaming. [M1 Max test cases](docs/validate.md#adapter-hot-swapping).
 - **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
   or DFlash2 draft from disk or Hugging Face.

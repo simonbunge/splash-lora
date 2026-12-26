@@ -395,6 +395,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
         return path_errors(self.route)
 
     def end_headers(self):
+        if (
+            self.command in ("GET", "HEAD")
+            and self.server.lora_root is not None
+            and (self.route == "/v1/models" or _MODEL_PATH.fullmatch(self.route))
+        ):
+            self.send_header("Cache-Control", "no-store")
         # A browser hands a page the response from another origin only when
         # the response names that origin, so every response to an admitted
         # origin does, errors and event streams too, and exposes the retry
@@ -575,7 +581,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
             probe = method != "DELETE" and find_route(self.route)[0] is None
             self.safe_error(APIError(404, "not found", "not_found"), log=not probe)
         else:
-            route.handler(self, *captured)
+            try:
+                route.handler(self, *captured)
+            except APIError as error:
+                self.safe_error(error)
 
     def _get_page(self):
         path = self.route
@@ -637,6 +646,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if set(body) != {"name", "path"}:
             raise APIError(400, "name and path are required")
         name = self._adapter_name(body)
+        if name in self.app.model_names:
+            raise APIError(400, "adapter name conflicts with a served model ID")
+        try:
+            serve_options.parse_served_model_name(name)
+        except argparse.ArgumentTypeError as error:
+            raise APIError(400, str(error)) from None
         path = body["path"]
         if not isinstance(path, str) or not path or "\x00" in path:
             raise APIError(400, "path must be a non-empty relative path")
@@ -715,7 +730,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
             "text/plain; version=0.0.4; charset=utf-8",
         )
 
-    def _models(self):
+    def _models(self, *, static_only=False):
+        names = dict.fromkeys(self.app.model_names)
+        if not static_only and self.server.lora_root is not None:
+            registry = self._adapter_command(AdapterCommandKind.LIST)
+            names.update((item["name"], None) for item in registry.get("adapters", ()))
         return [
             {
                 "id": name,
@@ -734,7 +753,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                     else {}
                 ),
             }
-            for name in self.app.model_names
+            for name in names
         ]
 
     def _limits(self):
@@ -766,7 +785,14 @@ class FrontendHandler(BaseHTTPRequestHandler):
         )
 
     def _get_model(self, name):
-        model = next((item for item in self._models() if item["id"] == name), None)
+        model = next(
+            (
+                item
+                for item in self._models(static_only=name in self.app.model_names)
+                if item["id"] == name
+            ),
+            None,
+        )
         if model is None:
             self.safe_error(APIError(404, "model not found", "model_not_found"))
         else:
@@ -869,6 +895,31 @@ class FrontendHandler(BaseHTTPRequestHandler):
         deadline = self.app.request_deadline(body, started_at)
         if route.adapter_selection:
             adapter = request_fields.lora_adapter(body)
+            model = body.get("model")
+            selected_model = None
+            if (
+                isinstance(model, str)
+                and model
+                and not self.server.app.accepts_model(model)
+            ):
+                if self.server.lora_root is None:
+                    raise APIError(404, f"model {model} not found", "model_not_found")
+                if model == "base" or "\x00" in model:
+                    raise APIError(404, f"model {model} not found", "model_not_found")
+                try:
+                    encoded_model = model.encode("utf-8")
+                except UnicodeEncodeError:
+                    raise APIError(
+                        404, f"model {model} not found", "model_not_found"
+                    ) from None
+                if len(encoded_model) > MAX_ADAPTER_NAME_BYTES:
+                    raise APIError(404, f"model {model} not found", "model_not_found")
+                if adapter and adapter != model:
+                    raise APIError(
+                        400, "model and lora_adapter select different adapters"
+                    )
+                selected_model = model
+                adapter = model
             if adapter != "base" and (adapter or self.server.startup_adapter):
                 remaining = remaining_request_time(deadline)
                 expiry = (
@@ -888,9 +939,19 @@ class FrontendHandler(BaseHTTPRequestHandler):
                     # A definitive refusal created no lease. A duplicate ID
                     # still belongs to its original request.
                     self._adapter_lease = 0
+                    if selected_model and str(result["error"]).startswith(
+                        "unknown adapter:"
+                    ):
+                        raise APIError(
+                            404, f"model {model} not found", "model_not_found"
+                        )
                     raise APIError(400, str(result["error"]))
                 self._adapter_version = result.get("version", "")
                 self._request_app = self.server.app.for_adapter_tokens(result)
+                if selected_model:
+                    self._request_app = self._request_app.for_selected_model(
+                        selected_model
+                    )
         return route.handler(self, body, deadline)
 
     def _generate(self, job, respond, started_at):

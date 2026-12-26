@@ -464,6 +464,10 @@ class Frontend:
             isinstance(model, str) and model in self.model_names
         )
 
+    def for_selected_model(self, model):
+        """Bind a pinned adapter's public model identity to one request."""
+        return _SelectedModelFrontend(self, model)
+
     def check_model(self, body):
         """Refuse a request whose model is one the server does not answer to
         (accepts_model)."""
@@ -1691,6 +1695,13 @@ class Frontend:
             public_id=secrets.token_hex(16),
             **fields,
         )
+
+
+class _SelectedModelFrontend(_AdapterFrontendMixin, Frontend):
+    def __init__(self, base, model):
+        object.__setattr__(self, "_base", base)
+        object.__setattr__(self, "response_model", model)
+        object.__setattr__(self, "model_names", (*base.model_names, model))
 
 
 class _AdapterFrontend(_AdapterFrontendMixin, Frontend):
