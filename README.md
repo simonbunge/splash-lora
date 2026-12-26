@@ -1,4 +1,4 @@
-# Splash with LoRA for M3 and newer
+# Splash with hot-swappable LoRA
 
 [![Splash CI](https://github.com/simonbunge/splash-lora/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/simonbunge/splash-lora/actions/workflows/ci.yml)
 
