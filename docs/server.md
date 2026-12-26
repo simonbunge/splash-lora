@@ -4,11 +4,11 @@
 
 For M1 and M2, build this LoRA fork from source. Check the
 [build requirements](README.md) first. On M3 or newer, use
-[splash-lora](https://github.com/simonbunge/splash-lora) instead.
+[the main branch](https://github.com/simonbunge/splash-lora/tree/main) instead.
 
 ```sh
-git clone https://github.com/simonbunge/splash-lora-m1.git
-cd splash-lora-m1
+git clone --branch m1 https://github.com/simonbunge/splash-lora.git
+cd splash-lora
 make -j4
 ./splash serve --model mlx-community/Qwen3.8-27B-4bit
 ```

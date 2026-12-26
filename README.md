@@ -1,21 +1,21 @@
 # Splash with LoRA for M1 and M2
 
-[![Splash CI](https://github.com/simonbunge/splash-lora-m1/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/simonbunge/splash-lora-m1/actions/workflows/ci.yml)
+[![Splash CI](https://github.com/simonbunge/splash-lora/actions/workflows/ci.yml/badge.svg?branch=m1)](https://github.com/simonbunge/splash-lora/actions/workflows/ci.yml?query=branch%3Am1)
 
 Serve a coding adapter, a chat adapter and the original model from **one loaded
 copy of the base weights**. Each request chooses which to use. You can replace
 an adapter while a response is streaming without restarting Splash or changing
 that response.
 
-| Mac | LoRA fork | Based on |
+| Mac | Branch | Based on |
 | --- | --- | --- |
-| M3 or newer | [simonbunge/splash-lora](https://github.com/simonbunge/splash-lora) | [Inco’s original Splash](https://github.com/incoai/splash) · 1.9.1 |
-| M1 or M2 | [simonbunge/splash-lora-m1](https://github.com/simonbunge/splash-lora-m1) **(this repo)** | [paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) · 1.9.1-m1 |
+| M3 or newer | [main branch](https://github.com/simonbunge/splash-lora/tree/main) | [Inco’s Splash 1.9.2](https://github.com/incoai/splash/releases/tag/1.9.2) |
+| M1 or M2 | [m1 branch](https://github.com/simonbunge/splash-lora/tree/m1) **(this branch)** | [paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) · 1.9.1-m1 |
 
 This community fork combines the shared LoRA implementation with paperniuk’s
 Apple7/8 GPU port. Its Metal kernels apply each request’s adapter to both
 ordinary projections and routed experts on M1/M2. The adapter files, server,
-scheduler and REST API are the same as in the M3+ fork. You only need this
+scheduler and REST API follow the same design as on the M3+ branch. You only need this
 checkout.
 
 ## LoRA support
@@ -37,9 +37,11 @@ checkout.
 
 Build **this checkout** on macOS 26.4+ with Xcode 26+, Python 3.12–3.14 and a
 [compatible Metal 4 toolchain](docs/README.md). Use `./splash` so you run the
-fork rather than an installed upstream CLI. From the repository root:
+fork rather than an installed upstream CLI:
 
 ```sh
+git clone --branch m1 https://github.com/simonbunge/splash-lora.git
+cd splash-lora
 make -j4
 mkdir -p "$HOME/splash-adapters"
 ./splash serve --model mlx-community/Qwen3.8-27B-4bit \

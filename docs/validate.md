@@ -44,7 +44,7 @@ that are bound to the same memory. Bind none to memory that the kernel writes
 through another, unless the kernel does not use it.
 
 [Splash CI](../.github/workflows/ci.yml) runs on GitHub-hosted Apple silicon
-(`macos-26`) for pushes to `main`, pull requests and manual runs. It compiles
+(`macos-26`) for pushes to `m1`, pull requests and manual runs. It compiles
 Metal shaders but does not run inference or download model weights. One Mac
 runs the source checks, native builds, CPU tests, desktop app tests, Python
 checks (3.12, 3.13 and 3.14 in separate environments) and all four sanitizer
