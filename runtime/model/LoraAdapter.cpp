@@ -13,7 +13,6 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -52,7 +51,6 @@ constexpr std::string_view kBias = ".lora_B.bias", kMagnitude = ".lora_magnitude
 constexpr std::string_view kMagnitudeWeight = ".lora_magnitude_vector.weight";
 // PEFT saves a module of the model's name "<name>" as "base_model.model.<name>".
 constexpr std::string_view kPeftPrefix = "base_model.model.";
-// Each buffer view starts on a cache line.
 constexpr uint64_t kAlignment = 64;
 
 struct ModuleTensors final {
@@ -65,8 +63,7 @@ struct ModuleTensors final {
 // By layer and module.
 using Modules = std::map<std::pair<uint32_t, uint32_t>, ModuleTensors>;
 
-// The rank the updates run at: whole steps of the staged tile, the rows
-// past the adapter's own of zeros.
+// Whole steps of the staged tile; the rows past the adapter's own are zeros.
 constexpr uint32_t paddedRank(uint32_t rank) {
   return (rank + GGUF_STAGED_STEP - 1) / GGUF_STAGED_STEP * GGUF_STAGED_STEP;
 }
@@ -84,8 +81,7 @@ std::string appliedModules() {
   return text;
 }
 
-// Tensors' names as a refusal lists them: each decoder layer's of one name
-// once, its layer as N and the layers after it, A and B as one.
+// Names as a refusal lists them: a decoder layer's once, its layer as N, A and B as one.
 std::string strayNames(const std::vector<std::string> &names) {
   std::map<std::string, std::vector<uint32_t>> grouped;
   for (std::string name : names) {
@@ -93,7 +89,6 @@ std::string strayNames(const std::vector<std::string> &names) {
       if (const size_t at = name.find(side); at != std::string::npos) name.replace(at, side.size(), ".lora_A|B.");
     const size_t layers = name.rfind("layers.");
     uint32_t layer = 0;
-    // The layer's digits, past "layers." where the name has it.
     const char *digits = layers == std::string::npos ? nullptr : name.data() + layers + 7;
     const auto parsed = digits ? std::from_chars(digits, name.data() + name.size(), layer)
                                : std::from_chars_result{nullptr, std::errc::invalid_argument};
@@ -276,16 +271,14 @@ Place place(Module module) {
   return {Target::Head, 0, nullptr};
 }
 
-// A module's part of a projection's update: its A's rows from `rankOffset`
-// of the update's t, its B's rows from `rowOffset` of its slot.
+// rowOffset is in the rows of its slot, rankOffset in the update's rank.
 struct Part final {
   uint32_t layer = 0;
   Module module = Module::LmHead;
   ModuleTensors tensors;
   uint32_t rowOffset = 0, rankOffset = 0, sourceRow = 0, sourceRows = 0;
 };
-// A slot of a projection's update: of the projection's rows from `firstRow`,
-// `rows` of them, and of its parts' ranks together.
+// The projection's rows [firstRow, firstRow + rows).
 struct SlotPlan final {
   size_t slot = 0;
   uint32_t firstRow = 0, rows = 0;
@@ -298,7 +291,6 @@ struct SlotPlan final {
     return sum;
   }
 };
-// A projection's update: of `inputs`, at the padded rank of its largest slot.
 struct UpdatePlan final {
   uint32_t layer = 0;
   Target target = Target::Head;
@@ -316,10 +308,8 @@ std::string label(uint32_t layer, Module module) {
                                   : "layer " + std::to_string(layer) + " " + std::string(moduleName(module));
 }
 
-// The adapter's updates over a target of `shapes`, each module mapped whole
-// to the rows it updates; any module that does not refuses the adapter.
-// The projections in the order of their first module, which lays the buffer
-// out and so the fingerprint the same way at every start.
+// The projections are in the order of their first module, which fixes the buffer's layout and so
+// the fingerprint.
 std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShapes &shapes) {
   std::vector<UpdatePlan> plans;
   for (const auto &[key, tensors] : modules) {
@@ -328,10 +318,7 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
     const std::string where = label(layer, module);
     const Place at = place(module);
     LoraSegment segment = shapes.head;
-    // Where the module's rows lie in its projection: its slot's first row,
-    // after the rows of the slots before it; its own first row there, after
-    // the slot's modules before it; and the rows of the slot's modules
-    // together.
+    // The slot's first row in the projection, the module's in the slot, and the slot's rows.
     uint32_t firstRow = 0, rowOffset = 0, sharedRows = segment.rows;
     if (module != Module::LmHead) {
       if (sharedModule(moduleId) && (layer >= shapes.layers.size() || !(shapes.layers[layer].*at.shape).rows))
@@ -379,7 +366,6 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
   return plans;
 }
 
-// The bytes of the adapter's A and B rows: one buffer, each view aligned.
 uint64_t adapterBytes(const std::vector<UpdatePlan> &plans) {
   uint64_t bytes = 0;
   for (const UpdatePlan &plan : plans) {
@@ -394,7 +380,6 @@ uint64_t adapterBytes(const std::vector<UpdatePlan> &plans) {
   return bytes;
 }
 
-// The tensor's values.
 std::vector<float> values(const SourceTensor &tensor) {
   std::vector<uint8_t> bytes(tensor.bytes);
   tensor.read(0, bytes);
@@ -415,8 +400,7 @@ std::vector<float> values(const SourceTensor &tensor) {
   return result;
 }
 
-// bf16, rounded to nearest even; finite values that round past the largest
-// finite bf16 saturate instead of becoming infinities.
+// Rounded to nearest even; finite values past the largest bf16 saturate.
 uint16_t bf16(float value) {
   if (!std::isfinite(value))
     throw WeightStoreError("LoRA adapter scaled value overflowed float range");
@@ -505,9 +489,7 @@ LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &g, bool sharedExpe
     }
     if (g.isFullAttentionLayer(index)) {
       const uint32_t kvRows = g.attentionKvHeads * g.attentionHeadDimension;
-      // Its queries' module holds each head's gates after its queries, or
-      // its gates are a module of their own, a row a query row, whose rows
-      // follow every head's queries (Muse Glimmer's self_attn.gate_proj).
+      // Each head's gates follow its queries in one module, or are a module of a row per query row.
       const bool gateModule = g.attentionGate && g.attentionGatesAfterQueries;
       layer.query = {(g.attentionGate && !gateModule ? 2u : 1u) * g.attentionWidth, hidden};
       if (gateModule) layer.attentionGate = {g.attentionWidth, hidden};
@@ -546,8 +528,7 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
     if (!projection || segment >= projection->blocks().segments.size()) return LoraSegment{};
     return LoraSegment{projection->blocks().segments[segment].outputSize, projection->inputSize};
   };
-  // The rows [first, first + rows) of a projection where one of its segments
-  // holds them all, and its segment that begins at a row; none otherwise.
+  // Rows [first, first + rows) where one segment holds them all, else none.
   const auto within = [](const ops::Projection &projection, uint32_t first, uint32_t rows) {
     for (const ops::QuantizedSegment &s : projection.blocks().segments)
       if (first >= s.columnOffset && rows <= s.outputSize && first - s.columnOffset <= s.outputSize - rows)
@@ -565,10 +546,7 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
   for (const LoraLayerTargets &targets : layers) {
     LoraTargetShapes::Layer &layer = shapes.layers.emplace_back();
     if (const uint32_t gates = targets.attentionInput ? targets.attentionGateRows : 0) {
-      // Its gates are a module of their own, a row a query row: the packed
-      // input holds the queries' rows and then the gates', in one segment or
-      // in two as their image holds them, before its keys' segment and its
-      // values'.
+      // The packed input holds the queries, gates, keys and values; one segment may hold the first two.
       const ops::Projection &input = *targets.attentionInput;
       const size_t keys = beginning(input, 2 * gates);
       const LoraSegment queries = within(input, 0, gates), gate = within(input, gates, gates);
@@ -601,8 +579,7 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
     layer.ffnHyperUp = of(targets.ffnHyperUp, 0);
     layer.gdnQkv = of(targets.gdnInput, 0);
     layer.gdnZ = of(targets.gdnInput, 1);
-    // b's rows, then a's, of the segment the loaders write beta | alpha in,
-    // as is or padded to whole tiles.
+    // The loaders write beta | alpha into one segment, as is or padded to whole tiles.
     const LoraSegment ab = of(targets.gdnInput, 2);
     const uint32_t heads = gdnHeads.valueHeads;
     if (heads && ab.rows >= 2 * heads && ab.rows <= gguf::tiledRows(2 * heads) && ab.rows % GGUF_STAGED_COLUMNS == 0)
@@ -1012,8 +989,7 @@ PreparedLoraAdapter prepareLoraAdapter(const LoraPackingDevice &device, std::spa
     ops::ProjectionLora update;
     update.rank = rank;
     update.slots = slots;
-    // The slots' A one after another; the views are of whole slots, so the
-    // padding of each lies between them.
+    // The slots' A, one after another at the padded rank.
     const uint64_t aBytes = uint64_t{rank} * inputSize * sizeof(uint16_t);
     const uint64_t aOffset = offset;
     offset += aligned(slots * aBytes);

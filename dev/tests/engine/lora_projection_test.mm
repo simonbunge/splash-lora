@@ -1452,7 +1452,7 @@ void uniformDoraNorm(MetalBackend &backend) {
   for (uint32_t i = 0; i < n; ++i) meta[2 * i] = 1;
   auto base = QuantizedSegment::planes(Q4K, n, k, upload(backend, codes.data(), codes.size()), {},
                                         upload(backend, meta.data(), meta.size() * sizeof(float)));
-  base.uniformQ4K = true;
+  base.codes = QuantizedSegment::Codes::Uniform;
   auto ratios = test::sharedBuffer(backend, n * sizeof(float));
   CommandGraph graph;
   lora::addDoraRatios(graph, base, bf16Buffer(backend, std::vector<float>(k)),

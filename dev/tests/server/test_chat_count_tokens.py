@@ -51,7 +51,11 @@ class ChatCountTokensTest(HarnessTestCase):
                 tokenizer.convert_tokens_to_ids(t) for t in QWEN.stop_tokens
             ),
         )
-        pin = {"first_added_token": len(tokenizer), "added_tokens": ["adapterword"]}
+        pin = {
+            "version": "v1",
+            "first_added_token": len(tokenizer),
+            "added_tokens": ["adapterword"],
+        }
         for path in ("/v1/chat/completions", "/v1/messages"):
             harness.server.startup_adapter = path == "/v1/messages"
             runtime.adapter_replies.extend([pin, {}, pin, {}])

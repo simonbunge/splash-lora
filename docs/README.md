@@ -10,6 +10,8 @@ These documents run from using Splash to working on it:
 - [Models](models.md): the model formats Splash loads, drafts, vision, chat
   templates, local model files, [serving multiple LoRA adapters](models.md#serving-multiple-adapters)
   and Splash packages.
+- [Tour](tour.md): one request and one start through the code, step by step, and
+  the words the code uses. Read it before the internals.
 - [Internals](internals.md): the code's boundaries, installation, weight
   loading, kernels, sparse attention, Neural Engine prefill, host steps,
   residency, admission and eviction, sliding windows, the disk tier, the native

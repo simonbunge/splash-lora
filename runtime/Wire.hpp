@@ -15,7 +15,7 @@
 
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 21;
+inline constexpr uint16_t kProtocolVersion = 22;
 inline constexpr uint32_t kMaxAdapterNameBytes = 128;
 inline constexpr uint32_t kMaxAdapterPathBytes = 4096;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the

@@ -8,6 +8,7 @@
 #include "model/SavedLoraModules.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -49,7 +50,6 @@ struct LoraPackingDevice final {
 
 // A layer's projections a module may update; null where the layer has none.
 struct LoraLayerTargets final {
-  // The attention's packed q, k and v, and its output.
   ops::Projection *attentionInput = nullptr, *attentionOutput = nullptr;
   ops::Projection *indexerQuery = nullptr, *indexerKey = nullptr;
   ops::Projection *gate = nullptr, *up = nullptr, *down = nullptr;
@@ -63,20 +63,13 @@ struct LoraLayerTargets final {
   // order, takes its columns (attachLoraAdapter).
   ops::Projection *gdnInput = nullptr, *gdnOutput = nullptr;
   ops::GdnHeadOrder gdnOutputOrder = ops::GdnHeadOrder::Grouped;
-  // A MoE block's shared expert, whose segments the adapter wraps as
-  // projections that carry its updates (see BlockMoeWeights::sharedLora);
-  // null without one.
+  // A MoE block's shared expert.
   ops::BlockMoeWeights *moe = nullptr;
-  // The rows of the attention's packed input its gates take as a module of
-  // their own (self_attn.gate_proj), a row a query row, after its queries'
-  // and before its keys', in the queries' segment or in one of their own
-  // (QwenTargetDimensions::attentionGatesAfterQueries); 0 where the queries'
-  // module holds its gates, or it has none.
+  // The rows of a gate module of their own, after the queries' and before the keys'; 0 where the queries' module holds
+  // the gates.
   uint32_t attentionGateRows = 0;
 };
 
-// A target's GDN value heads: of each key head valueHeads / keyHeads, of
-// headDimension values each; none without GDN mixers.
 struct LoraGdnHeads final {
   uint32_t keyHeads = 0, valueHeads = 0, headDimension = 0;
 };
@@ -88,21 +81,12 @@ template <class Layout> [[nodiscard]] constexpr bool loraSharedExpert(const Layo
   return layout.ffnKind == QwenFfnKind::SparseMoe && layout.sharedExpertSlices == 1;
 }
 
-// The rows and inputs of the projection segment a module updates: none where
-// rows is 0.
 struct LoraSegment final {
   uint32_t rows = 0, inputs = 0;
   bool operator==(const LoraSegment &) const = default;
 };
-// What a target gives each module, as rows by inputs of the segment it
-// updates: of each decoder layer, and of the vocabulary head. An attention's
-// queries hold each head's gates with them, or the gates are a module of
-// their own, attentionGate, whose rows follow the queries' in the slot they
-// share. A GDN's b and a take its input's third segment, a row of each value
-// head, b's first (HF's beta | alpha), and the B of the slot they share holds
-// the rows the loaders may pad that segment to, whole quantized tiles
-// (gguf::tiledRows). The shared expert's are none where the target takes no
-// update of it (loraSharedExpert).
+// The rows by inputs of the segment each module updates. A GDN's b and a share its input's third segment, b's rows
+// first.
 struct LoraTargetShapes final {
   struct Layer final {
     LoraSegment query, attentionGate, key, value, indexerQuery, indexerKey, attentionOutput, gate, up, down,
@@ -115,28 +99,20 @@ struct LoraTargetShapes final {
   LoraSegment head;
   bool operator==(const LoraTargetShapes &) const = default;
 };
-// A target's, from its layout before its weights load: the projections the
-// loaders build of `dimensions` (GgufImage's and SafetensorsImage's), the
-// shared expert's where `sharedExpert` (loraSharedExpert).
+// From the layout, before the weights load.
 [[nodiscard]] LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &dimensions, bool sharedExpert);
-// A target's of `layout` so: of the layers its weights load as, which attach
-// updates (a looped Qwen4's weightLayout(), not its layer applications), the
-// shared expert's where loraSharedExpert(layout).
+// Of the layers its weights load as, not a looped Qwen4's layer applications.
 template <class Layout> [[nodiscard]] LoraTargetShapes loraTargetShapes(const Layout &layout) {
   if constexpr (requires { layout.weightLayout(); })
     return loraTargetShapes(layout.weightLayout(), loraSharedExpert(layout));
   else
     return loraTargetShapes(layout, loraSharedExpert(layout));
 }
-// A target's, from the projections of its loaded layers and its head, the
-// shared expert's where `sharedExpert`, a GDN's b and a of `gdnHeads`.
+// From the projections of the loaded layers and head.
 [[nodiscard]] LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, const ops::Projection &head,
                                                 bool sharedExpert, LoraGdnHeads gdnHeads);
 
-// The bytes attachLoraAdapter allocates for the adapter in `directory`. Read
-// before the target's weights load (ModelSizing), it refuses there the
-// adapter whose tensors and shapes do not each map to a module of `shapes`
-// whole.
+// The bytes attachLoraAdapter allocates; throws where a tensor does not map to a module of `shapes` whole.
 [[nodiscard]] uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout,
                                         const LoraTargetShapes &shapes);
 [[nodiscard]] uint64_t loraAdapterBytes(const SafetensorsCheckpoint &checkpoint, const LoraAdapterLayout &layout,
@@ -256,26 +232,20 @@ private:
                                                      LoraGdnHeads gdnHeads, std::string sourceFingerprint,
                                                      float headBiasScale = 1.0f);
 
-// Attaches the adapter's updates to `layers`' projections and counts them in
-// `weights`: its allocation, and its fingerprint, which then covers the
-// updates' values and the modules they update.
+// Attaches the updates and counts them in `weights`, its fingerprint included.
 void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
                        const std::filesystem::path &directory, const LoraAdapterLayout &layout,
                        QwenTargetWeightsBase &weights, bool sharedExpert, LoraGdnHeads gdnHeads,
                        bool geometryOnly = false, float headBiasScale = 1.0f,
                        ops::FloatOutput embeddingElement = ops::FloatOutput::BFloat16);
 
-// The projections of a family's layer: its attention mixer's and its dense
-// FFN's, by the members the families name them with.
 template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &layer) {
   LoraLayerTargets targets;
   const auto attention = [&](QwenAttentionWeights &mixer) {
     targets.attentionInput = &mixer.inputProjection;
     targets.attentionOutput = &mixer.outputProjection;
   };
-  // A layer's mixer is the attention, or one of the mixers its family's
-  // layers hold. A family whose layers are not Qwen's has none
-  // (inspectModelRoot refuses its adapter).
+  // A family whose layers are not Qwen's has none; inspectModelRoot refuses its adapter.
   if constexpr (requires { attention(layer.mixer); })
     attention(layer.mixer);
   else if constexpr (requires { std::get_if<QwenAttentionWeights>(&layer.mixer); })
@@ -303,6 +273,8 @@ template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &la
     targets.down = &layer.downProjection;
   } else if constexpr (requires { std::visit(dense, layer.ffn); }) {
     std::visit(dense, layer.ffn);
+  } else if constexpr (requires { layer.ffn; }) {
+    dense(layer.ffn);
   }
   if constexpr (requires { layer.ffn.sharedScalarGate; })
     if (layer.ffn.gate.routed.inputSize) targets.moe = &layer.ffn;

@@ -9,7 +9,7 @@ that response.
 
 | Mac | LoRA fork | Based on |
 | --- | --- | --- |
-| M3 or newer | [simonbunge/splash-lora](https://github.com/simonbunge/splash-lora) **(this repo)** | [Inco’s original Splash](https://github.com/incoai/splash) · 1.9.1 |
+| M3 or newer | [simonbunge/splash-lora](https://github.com/simonbunge/splash-lora) **(this repo)** | [Inco’s Splash 1.9.2](https://github.com/incoai/splash/releases/tag/1.9.2) |
 | M1 or M2 | [simonbunge/splash-lora-m1](https://github.com/simonbunge/splash-lora-m1) | [paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) · 1.9.1-m1 |
 
 This community fork adds per-request adapter selection and live replacement
@@ -207,8 +207,9 @@ up to 1,048,576 tokens when memory permits. To override a setting, pass it to
 | `--max-cache-disk 16G` | Cap the SSD cache (auto: up to 32 GiB). Use `0` to disable. |
 | `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
 
-Qwen4-35B-A3B, Inkling-2-Mini and Muse Glimmer default to BF16 activations.
-Other models use `auto`. Eligible models use the Neural Engine for prefill
+On M5 and later Macs, Splash reads prompts with
+[INT8 activations](docs/server.md#activation-precision) where the weights allow
+it, except on Inkling-2-Mini. Eligible models use the Neural Engine for prefill
 when faster.
 
 The server listens on localhost without authentication by default. For LAN
@@ -275,7 +276,7 @@ packages ship precompiled kernels; the source build above compiles them locally.
 
 ## More
 
-- [What’s new in Splash 1.9.1](docs/release-notes/1.9.1.md)
+- [What’s new in Splash 1.9.2](docs/release-notes/1.9.2.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
 - Report LoRA issues in this repository. For issues reproducible on unmodified
   [upstream Splash](https://github.com/incoai/splash/issues), use Inco’s tracker.

@@ -108,6 +108,8 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.u32(thinking.alsoEnds);
   out.u32(request.headTokens);
   out.u32(static_cast<uint32_t>(thinking.start.size()));
+  out.u32(request.callOpening.tag);
+  for (const uint32_t token : request.callOpening.mark) out.u32(token);
   out.u32(static_cast<uint32_t>(request.adapter.size()));
   out.u64(request.adapterLease);
   out.words(request.promptTokens);
@@ -213,6 +215,7 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     event.vocabularySize = in.u32();
     event.maskRows = in.u32();
     event.stopTokens = in.words(in.u32());
+    event.repliesFile = in.rest();
     return event;
   }
   case FrameType::Start: {

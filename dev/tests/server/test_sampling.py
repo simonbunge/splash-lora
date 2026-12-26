@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 from unittest import mock
 
@@ -45,7 +46,7 @@ class SamplingTests(HarnessTestCase):
 
                 def command(operation, name="", **kwargs):
                     commands.append((operation, name, kwargs["lease"]))
-                    return {}
+                    return {"version": "v1"}
 
                 with (
                     mock.patch.object(
@@ -72,13 +73,32 @@ class SamplingTests(HarnessTestCase):
                     runtime.requests[-1].frame.adapter_lease, commands[0][2]
                 )
                 self.assertEqual(runtime.requests[-1].frame.adapter, "")
-                view.assert_called_once_with({})
+                view.assert_called_once_with({"version": "v1"})
+
+    def test_adapter_release_bypasses_draining(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        runtime.adapter_replies = [{}]
+        harness.backend.draining = True
+        try:
+            result = harness.backend.adapter_command(
+                native_wire.AdapterCommandKind.RELEASE,
+                lease=42,
+                generation=runtime.restart_count + 1,
+            )
+        finally:
+            harness.backend.draining = False
+        self.assertEqual(result, {})
+        self.assertEqual(
+            runtime.adapter_commands[0][0], native_wire.AdapterCommandKind.RELEASE
+        )
+        self.assertEqual(runtime.adapter_commands[0][2], 42)
 
     def test_startup_adapter_and_base_are_distinct(self):
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         harness.server.startup_adapter = True
-        runtime.adapter_replies = [{}, {}]
+        runtime.adapter_replies = [{"version": "v1"}, {}]
         for selector in ({}, {"lora_adapter": "base"}):
             status, _, payload = harness.request_and_wait(
                 "POST", "/v1/chat/completions", chat_body(**selector)
@@ -104,7 +124,7 @@ class SamplingTests(HarnessTestCase):
 
         def command(operation, name="", **kwargs):
             commands.append((operation, name, kwargs["lease"]))
-            return {}
+            return {"version": name or "v1"}
 
         with mock.patch.object(harness.backend, "adapter_command", side_effect=command):
             status, _, payload = harness.request_and_wait(
@@ -152,7 +172,7 @@ class SamplingTests(HarnessTestCase):
         harness = self.harness()
         for pin_result, expected in (
             ({"error": "adapter lease already exists"}, 400),
-            ({}, 400),
+            ({"version": "v1"}, 400),
             (TimeoutError("PIN timed out"), 408),
         ):
             commands = []
@@ -189,10 +209,83 @@ class SamplingTests(HarnessTestCase):
             self.assertEqual(commands[0][1], commands[1][1])
             self.assertNotEqual(commands[0][1], 0)
 
+    def test_pin_timeout_at_request_deadline_returns_504_and_releases(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        commands = []
+        original = runtime.adapter_command
+
+        def command(operation, *args, timeout, **kwargs):
+            commands.append((operation, kwargs["lease"]))
+            if operation == native_wire.AdapterCommandKind.PIN:
+                threading.Event().wait(timeout)
+                raise TimeoutError("PIN timed out")
+            return original(operation, *args, timeout=timeout, **kwargs)
+
+        runtime.adapter_replies = [{}]
+        with mock.patch.object(runtime, "adapter_command", side_effect=command):
+            status, _, payload = harness.request_and_wait(
+                "POST",
+                "/v1/chat/completions",
+                chat_body(lora_adapter="example", timeout=0.05),
+            )
+        self.assertEqual(
+            (status, json.loads(payload)["error"]["code"]),
+            (504, "request_timeout"),
+        )
+        self.assertEqual(
+            [operation for operation, _ in commands],
+            [
+                native_wire.AdapterCommandKind.PIN,
+                native_wire.AdapterCommandKind.RELEASE,
+            ],
+        )
+        self.assertEqual(commands[0][1], commands[1][1])
+        self.assertFalse(runtime.requests)
+
+    def test_expired_pin_refusal_returns_request_timeout_without_release(self):
+        harness = self.harness()
+        commands = []
+
+        def command(operation, name="", *, timeout, **kwargs):
+            commands.append(operation)
+            threading.Event().wait(timeout)
+            return {"error": "adapter lease has expired"}
+
+        with mock.patch.object(harness.backend, "adapter_command", side_effect=command):
+            status, _, payload = harness.request_and_wait(
+                "POST",
+                "/v1/chat/completions",
+                chat_body(lora_adapter="example", timeout=0.05),
+            )
+        self.assertEqual(
+            (status, json.loads(payload)["error"]["code"]),
+            (504, "request_timeout"),
+        )
+        self.assertEqual(commands, [native_wire.AdapterCommandKind.PIN])
+
+    def test_pin_early_timeout_remains_engine_busy(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        original = runtime.adapter_command
+
+        def command(operation, *args, **kwargs):
+            if operation == native_wire.AdapterCommandKind.PIN:
+                raise TimeoutError("PIN timed out")
+            return original(operation, *args, **kwargs)
+
+        runtime.adapter_replies = [{}]
+        with mock.patch.object(runtime, "adapter_command", side_effect=command):
+            status, _, payload = harness.request_and_wait(
+                "POST", "/v1/chat/completions", chat_body(lora_adapter="example")
+            )
+        self.assertEqual(
+            (status, json.loads(payload)["error"]["code"]),
+            (503, "engine_busy"),
+        )
+
     def test_sampling_fields_reach_the_engine_and_are_validated_per_field(self):
-        """Every generation API takes the same sampling fields, Messages too,
-        which Anthropic defines three of, and refuses a value out of range
-        with the same 400, before the engine sees the request."""
+        """Messages too, of which Anthropic defines three."""
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         for api, (path, body) in GENERATION_APIS.items():
@@ -346,13 +439,10 @@ class SamplingTests(HarnessTestCase):
         )
 
     def test_every_generation_api_takes_chats_generation_fields(self):
-        """Each of Chat's sampling and scheduling fields reaches the engine's
-        request from every generation API, and a bad value of each is
-        refused alike: none is dropped, as Messages dropped the penalties and
-        min_p, which Anthropic does not define."""
+        """None is dropped, those Anthropic does not define included."""
         runtime = FakeRuntime()
         harness = self.harness(runtime)
-        harness.backend.adapter_command = mock.Mock(return_value={})
+        harness.backend.adapter_command = mock.Mock(return_value={"version": "v1"})
         # A value apart from its default for every field.
         sampling = {
             "temperature": 0.5,
@@ -459,7 +549,7 @@ class SamplingTests(HarnessTestCase):
         # A default a request could not send would refuse every request that
         # leaves the field out, blaming the client.
         tokenizer = FakeTokenizer()
-        for defaults in ({"top_p": 0}, {"top_k": 1.5}, {"seed": 1}):
+        for defaults in ({"top_p": 0}, {"top_k": 1.5}):
             with self.subTest(defaults=defaults):
                 with self.assertRaisesRegex(ValueError, "invalid sampling default"):
                     make_frontend(
@@ -545,10 +635,7 @@ class SamplingTests(HarnessTestCase):
         self.assertEqual(sampling.temperature, 0.2)
 
     def test_thinking_off_samples_as_thinking_on(self):
-        """A request that turns thinking off gets its family's sampling, the
-        one a request that thinks gets, through every API and every way it
-        turns thinking off: Splash keeps no sampling of its own for answers
-        without thinking, for 122B's temperature 0.6 as for Qwen's 1.0."""
+        """Through every API and every way it turns thinking off."""
         cases = (
             ("/v1/chat/completions", chat_body(), None),
             ("/v1/chat/completions", chat_body(reasoning_effort="high"), True),

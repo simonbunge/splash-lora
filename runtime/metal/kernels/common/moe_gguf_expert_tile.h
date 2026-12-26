@@ -3,14 +3,8 @@
 #include "metal/kernels/common/gguf_staged_tile.h"
 #include "metal/kernels/common/moe_expert_slab.h"
 
-// The column tile of an expert pass (moe_column_tile): a lane's sums of one column (column_dot_rows) over the tile's
-// `rows` live rows, live row r at row_at(r), in the run-time format of `s` among those `formats` switches to, after the
-// pass filled its pair table in `table`. Out of line: inlined beside the staged tile, a 10-core M4 (Apple9) under
-// shader validation summed one element of the staged accumulator wrongly once the passes decoded their formats alone
-// (moe_gguf.metal's moe_formats), the same kernels right without validation. row_at holds copies of the row pointers
-// and of K: by reference they lie in the pass's thread memory, and under shader validation the matrix tile's down
-// threadgroups then read zeros for their second column tile on, of every tile of up to 16 rows (Apple10 and Apple11,
-// macOS 27).
+// noinline and row_at's by-value captures work around miscompiles under shader validation: wrong staged sums on Apple9,
+// zero row pointers in the down pass on Apple10 and 11.
 template <class Formats, class RowAt>
 __attribute__((noinline)) void moe_column_sums(Formats formats, RowAt row_at, uint rows, uint K, MoeGgufSegment s,
                                                uint column, threadgroup half2 *table,
@@ -20,8 +14,7 @@ __attribute__((noinline)) void moe_column_sums(Formats formats, RowAt row_at, ui
   });
 }
 
-// A chained down tile can read only its own live rows: the next expert
-// may still be writing its rows. Pass that limit to the staging loads.
+// A chained down tile may read only its live rows: the next expert may still be writing its own.
 template <ushort Rows, bool Chained>
 inline auto moe_tile_input_rows(uint live) {
   if constexpr (Chained) return dextents<int, 1>{int(live)};
@@ -106,9 +99,7 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     static_assert(R * GGUF_STAGED_COLUMNS * sizeof(bfloat) <= kStagedSimdgroupStage * sizeof(half),
                   "the sums fit a stage");
     threadgroup bfloat *park = reinterpret_cast<threadgroup bfloat *>(my);
-    // Past the products, of the stage the park takes, a threadgroup barrier before the lanes go on, as the prompt
-    // attention's steps (splash_attention_chunk_split): a partial tile's simdgroups all park, as tile.rows is the
-    // threadgroup's.
+    // Every simdgroup of the threadgroup reaches this barrier: tile.rows is the threadgroup's.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     gguf_elements(acc, [&](uint row, uint column, float v) {
       park[row * GGUF_STAGED_COLUMNS + column] = bfloat(v * scale);
