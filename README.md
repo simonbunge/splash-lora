@@ -7,16 +7,16 @@ copy of the base weights**. Each request chooses which to use. You can replace
 an adapter while a response is streaming without restarting Splash or changing
 that response.
 
-| Mac | LoRA fork | Based on |
+| Mac | Branch | Based on |
 | --- | --- | --- |
-| M3 or newer | [simonbunge/splash-lora](https://github.com/simonbunge/splash-lora) **(this repo)** | [Inco’s Splash 1.9.2](https://github.com/incoai/splash/releases/tag/1.9.2) |
-| M1 or M2 | [simonbunge/splash-lora-m1](https://github.com/simonbunge/splash-lora-m1) | [paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) · 1.9.1-m1 |
+| M3 or newer | [`main`](https://github.com/simonbunge/splash-lora/tree/main) **(this branch)** | [Inco’s Splash 1.9.2](https://github.com/incoai/splash/releases/tag/1.9.2) |
+| M1 or M2 | [`m1`](https://github.com/simonbunge/splash-lora/tree/m1) | [paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) · 1.9.1-m1 |
 
 This community fork adds per-request adapter selection and live replacement
-to Inco’s existing server, scheduler and Metal operators. The M1/M2 fork uses
+to Inco’s existing server, scheduler and Metal operators. The M1/M2 branch uses
 the same loader and REST API, with different Metal kernels for Apple7/8 GPUs.
-Neither fork runs a second inference engine or merges adapters into the base
-weights.
+Neither branch runs a second inference engine or merges adapters into the base
+weights. Follow the documentation on the branch for your Mac.
 
 ## LoRA support
 
@@ -40,6 +40,8 @@ Build **this checkout** on macOS 26.4+ with Xcode 26+, Python 3.12–3.14 and a
 fork rather than an installed upstream CLI. From the repository root:
 
 ```sh
+git clone --branch main https://github.com/simonbunge/splash-lora.git
+cd splash-lora
 make -j4
 mkdir -p "$HOME/splash-adapters"
 ./splash serve --model mlx-community/Qwen3.8-27B-4bit \
