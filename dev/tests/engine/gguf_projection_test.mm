@@ -796,6 +796,14 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
                                 {}, kPoisonNaN, N + 512, label);
         rowsUnwritten(out, live, fused.outputSize, label);
         checkValues(out, within(dots, true), within(dots, true), {}, wl, live, N + 512, label);
+        if (f == Q4K) {
+          const auto sums = [&](const LinearPlan &plan) {
+            return floatOutput(backend, linear, plan, fused, rows, out, within(dots, true), N + 512, label);
+          };
+          if (sums(Linear::plan(wl, config, FloatOutput::BFloat16).sums()) !=
+              sums(Linear::plan(wl, config, FloatOutput::Float32)))
+            fail(label + ": grouped LoRA sums differ from the separate FP32 projections");
+        }
         uint32_t offset = 0;
         for (const Tensor *part : parts) {
           const Projection alone = projection({part}, part->N);

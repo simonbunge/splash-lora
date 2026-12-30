@@ -394,13 +394,18 @@ ratios, supported biases, saved modules and embeddings have their own paths;
 they are not simply merged into the base image.
 
 For an adapted linear projection, `LinearPlan::sums` writes base `W x` in
-FP32 before its epilogue. `lora::addUpdates` gathers owner rows when needed,
-computes `t = A x` in BF16 scratch, and a
-[`lora_tile` kernel](../runtime/metal/kernels/shared/lora.metal) adds `B t`
-to the FP32 sums before the residual or gated activation and final rounding.
+FP32 before its epilogue. The short-decode column kernel keeps eligible
+attention segments in one dispatch. `lora::addUpdates` gathers owner rows
+when needed and computes `t = A x` in BF16 scratch. The
+[correction kernel](../runtime/metal/kernels/shared/lora.metal) adds `B t`
+before the residual or gated activation and final rounding. Short decode
+steps use the live rows; larger steps and prefill retain the matrix tile.
 The head can update FP32 logits in place. Base and differently adapted rows
-can therefore run in the same command. Adapted gate/up projections run
-sequentially and reuse scratch.
+can run in the same command. Where a decode step can pair gate and up
+for one ordinary adapter, it corrects their separate FP32 sums before the
+gated activation. This includes eligible rotated PQ2_0 verification steps
+on the INT8 decode kernel and larger uniform batches on the paired INT8
+tile. Padded projections and mixed adapters keep the separate passes.
 
 For a supported shared expert, affected layers recompute its dense FFN and
 replace its routed shared rows before the normal combine applies the scalar
