@@ -524,6 +524,7 @@ private:
   LinearWorkload workload_;
   LinearConfig config_;
   FloatOutput destination_;
+  bool loraSums_ = false;
   // The plan's projection multiplies the rotated input (InputRotation).
   bool rotated_ = false;
   std::shared_ptr<const std::vector<LinearPlan>> passes_;

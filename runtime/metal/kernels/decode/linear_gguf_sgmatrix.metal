@@ -1035,12 +1035,21 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
   }
 #pragma unroll
   for (uint r = 0; r < L; ++r) {
-    const float2 gate = float2(float(bfloat(acc[r][0].x)), float(bfloat(acc[r][0].y)));
-    const float2 up = float2(float(bfloat(acc[r][1].x)), float(bfloat(acc[r][1].y)));
+    if constexpr (is_same_v<Out, float>) {
 #pragma unroll
-    for (uint i = 0; i < 2; ++i) {
-      const ulong at_out = ulong(r * 8 + fn + i) * p.out_stride + column;
-      out[at_out] = Out(up[i] * splash_silu(gate[i]));
+      for (uint i = 0; i < 2; ++i) {
+        const ulong at_out = ulong(r * 8 + fn + i) * (2 * ulong(p.out_stride)) + column;
+        out[at_out] = acc[r][0][i];
+        out[at_out + p.out_stride] = acc[r][1][i];
+      }
+    } else {
+      const float2 gate = float2(float(bfloat(acc[r][0].x)), float(bfloat(acc[r][0].y)));
+      const float2 up = float2(float(bfloat(acc[r][1].x)), float(bfloat(acc[r][1].y)));
+#pragma unroll
+      for (uint i = 0; i < 2; ++i) {
+        const ulong at_out = ulong(r * 8 + fn + i) * p.out_stride + column;
+        out[at_out] = Out(up[i] * splash_silu(gate[i]));
+      }
     }
   }
 }
@@ -1122,11 +1131,11 @@ GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
                                                        reinterpret_cast<device bfloat *>(out), partials, counters, \
                                                        aux, p, EP, tg, tid, sg, lane, lut, coefs, &arrival);    \
   }
-#define GGUF_SGF_GATE_UP_KERNEL(Name, F, L)                                                                     \
+#define GGUF_SGF_GATE_UP_KERNEL(Name, F, L, Out)                                                                \
   kernel void Name(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],             \
                    device uchar *g0 [[buffer(2)]], device uchar *g1 [[buffer(3)]], device uchar *gm [[buffer(4)]], \
                    device uchar *u0 [[buffer(5)]], device uchar *u1 [[buffer(6)]], device uchar *um [[buffer(7)]], \
-                   device bfloat *out [[buffer(8)]], device coherent(device) float *partials [[buffer(9)]],     \
+                   device Out *out [[buffer(8)]], device coherent(device) float *partials [[buffer(9)]],        \
                    device atomic_uint *counters [[buffer(10)]], constant GgufDecodeParams &p [[buffer(11)]],    \
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],         \
                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {       \
@@ -1134,7 +1143,7 @@ GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
     threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                               \
     threadgroup uint arrival;                                                                                   \
     gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                               \
-    gguf_sg::decode_fragment_paired<F, L, true, bfloat>(table, sums, g0, g1, gm, u0, u1, um, out, partials,     \
+    gguf_sg::decode_fragment_paired<F, L, true, Out>(table, sums, g0, g1, gm, u0, u1, um, out, partials,        \
                                                         counters, p, tg, tid, sg, lane, lut, coefs, &arrival);  \
   }
 #define GGUF_SGF_EPILOGUES(F, f, L)                                                                             \
@@ -1144,8 +1153,10 @@ GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_g, F, L, GGUF_DECODE_UP_WITH_GATE, bfloat)
 #define GGUF_SGF_LANES(F, f)                                                                                    \
   GGUF_SGF_EPILOGUES(F, f, 1) GGUF_SGF_EPILOGUES(F, f, 2) GGUF_SGF_EPILOGUES(F, f, 3) GGUF_SGF_EPILOGUES(F, f, 4) \
-  GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l1_gu, F, 1) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l2_gu, F, 2) \
-  GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l3_gu, F, 3) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l4_gu, F, 4)
+  GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l1_gu, F, 1, bfloat) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l2_gu, F, 2, bfloat) \
+  GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l3_gu, F, 3, bfloat) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l4_gu, F, 4, bfloat) \
+  GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l1_gu_f32, F, 1, float) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l2_gu_f32, F, 2, float) \
+  GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l3_gu_f32, F, 3, float) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l4_gu_f32, F, 4, float)
 #define GGUF_SGF_FORMAT(F, f) GGUF_SGF_LANES(gguf_sg::F32Format<F>::type, f)
 QUANT_REGISTER_FORMATS(GGUF_SGF_FORMAT)
 #undef GGUF_SGF_FORMAT

@@ -104,15 +104,19 @@ void addUpdates(metal::CommandGraph &graph, const Linear &linear, const LinearBu
   requireBytes(y, values * elementBytes(destination), "LoRA output");
   if (epilogue != LinearEpilogue::None)
     requireBytes(aux, values * sizeof(uint16_t), epilogue == LinearEpilogue::Residual ? "LoRA residual" : "LoRA gate");
-  // Apple7/8 run the tile on simdgroup matrices (lora_mma.metal).
-  const std::string kernel = kernelInstance(std::string(linear.calibration().simdgroupMma ? "lora_tile_mma" : "lora_tile") +
+  uint32_t firstRow = 0;
+  for (const auto &owner : owners) {
+    if (!owner.count) continue;
+    // Apple7/8 use narrower simdgroup-matrix tiles for short decode owners.
+    const bool mma = linear.calibration().simdgroupMma;
+    const uint32_t tileRows = mma && decode && owner.count <= 16 ? (owner.count <= 8 ? 8 : 16) : kTileRows;
+    const char *tile = !mma ? "lora_tile" : tileRows == 8 ? "lora_tile_mma8" :
+                       tileRows == 16 ? "lora_tile_mma16" : "lora_tile_mma";
+    const std::string kernel = kernelInstance(std::string(tile) +
                                                 (epilogue == LinearEpilogue::None       ? "_a"
                                                  : epilogue == LinearEpilogue::Residual ? "_r"
                                                                                         : "_g"),
                                             destination);
-  uint32_t firstRow = 0;
-  for (const auto &owner : owners) {
-    if (!owner.count) continue;
     if (bool(owner.indices) != indexed || (!indexed && owner.count > rows - firstRow))
       throw std::invalid_argument("LoRA owners must partition contiguous rows or all use indexed rows");
     if (indexed) requireBytes(owner.indices, uint64_t{owner.count} * sizeof(uint32_t), "LoRA row indices");
@@ -194,7 +198,7 @@ void addUpdates(metal::CommandGraph &graph, const Linear &linear, const LinearBu
                 {sums, update ? t : sums, b[0], b[1], b[2],
                  epilogue == LinearEpilogue::None ? sums : aux, y, indices,
                  biases[0], biases[1], biases[2], ratios[0], ratios[1], ratios[2]},
-                params, {columnTiles, (owner.count + kTileRows - 1) / kTileRows, 1}, {32, 1, 1});
+                params, {columnTiles, (owner.count + tileRows - 1) / tileRows, 1}, {32, 1, 1});
     }
   }
   if (!indexed && firstRow != rows) throw std::invalid_argument("LoRA owners must cover every row");

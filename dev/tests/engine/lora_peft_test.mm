@@ -395,9 +395,9 @@ Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection
   out.intact = scratch.intact() && input.intact() && output.intact() && res.intact() && gateScratch.intact() &&
                intermediate.intact();
   for (const auto &d : graph.dispatches()) {
-    // Apple7/8's kernels (lora_tile_mma_*) stand in for lora_tile_*.
     std::string name = d.pipelineName;
-    if (name.starts_with("lora_tile_mma_")) name.erase(sizeof("lora_tile_") - 1, sizeof("mma_") - 1);
+    if (name.starts_with("lora_tile_mma"))
+      name.erase(sizeof("lora_tile_") - 1, name.find('_', sizeof("lora_tile_mma") - 1) + 1 - (sizeof("lora_tile_") - 1));
     out.pipelines.push_back(std::move(name));
     const auto g = d.threadgroups, t = d.threadsPerThreadgroup;
     out.grids.push_back({g.x, g.y, g.z, t.x, t.y, t.z});
@@ -408,15 +408,16 @@ Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection
                          : kind == Kind::Plain  ? "lora_tile_a"
                          : kind == Kind::GateUp ? "lora_tile_g"
                                                 : "lora_tile_r";
-    if (out.pipelines.empty() || out.pipelines.back() != finish)
+    if (out.pipelines.empty() || (out.pipelines.back() != finish && !(pair && out.pipelines.back() == "lora_pair_finish")))
       fail(std::string("expected the projection to finish with ") + finish);
   }
   if (ffn || pair) {
     const auto has = [&](const char *name) {
       return std::find(out.pipelines.begin(), out.pipelines.end(), name) != out.pipelines.end();
     };
-    if (has("lora_tile_a") != bool(gate->lora)) fail("gate epilogue does not match its adapter");
-    if (has("lora_tile_g") != bool(up->lora)) fail("up epilogue does not match its adapter");
+    const bool paired = has("lora_pair_finish");
+    if ((paired || has("lora_tile_a")) != bool(gate->lora)) fail("gate epilogue does not match its adapter");
+    if ((paired || has("lora_tile_g")) != bool(up->lora)) fail("up epilogue does not match its adapter");
   }
   out.y.resize(uint64_t{rows} * outWidth);
   if (kind == Kind::Head) {

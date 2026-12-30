@@ -247,9 +247,14 @@ void requireUpdates(const CommandGraph &graph, std::initializer_list<std::string
                     const std::string &label, bool finalProjectionUpdated = true) {
   auto next = expected.begin();
   for (const auto &dispatch : graph.dispatches()) {
-    // Apple7/8's kernels (lora_tile_mma_*) stand in for lora_tile_*.
+    // Apple7/8's simdgroup-matrix variants stand in for lora_tile_*.
     std::string name = dispatch.pipelineName;
-    if (name.starts_with("lora_tile_mma_")) name.erase(sizeof("lora_tile_") - 1, sizeof("mma_") - 1);
+    if (name.starts_with("lora_tile_mma16_"))
+      name.erase(sizeof("lora_tile_") - 1, sizeof("mma16_") - 1);
+    else if (name.starts_with("lora_tile_mma8_"))
+      name.erase(sizeof("lora_tile_") - 1, sizeof("mma8_") - 1);
+    else if (name.starts_with("lora_tile_mma_"))
+      name.erase(sizeof("lora_tile_") - 1, sizeof("mma_") - 1);
     if (name.starts_with("lora_tile_")) {
       if (next == expected.end() || name != *next++) return fail(label + ": unexpected update " + name);
     } else if (name.find("_lora") != std::string::npos && !name.starts_with("gguf_float")) {
@@ -648,7 +653,12 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
     const PrefillFfnBuffers buffers{normalized.view, gateScratch.view, intermediateRows.view, scratch.bindings()};
     CommandGraph graph;
     linear.addSwiGlu(graph, {&gate, &up, &down}, buffers, residualRows.view, output.view, rows);
-    if (updates == SwiGluUpdates::All)
+    const bool paired = std::ranges::any_of(graph.dispatches(), [](const auto &d) {
+      return d.pipelineName == "lora_pair_finish";
+    });
+    if (paired)
+      requireUpdates(graph, {"lora_tile_r"}, label);
+    else if (updates == SwiGluUpdates::All)
       requireUpdates(graph, {"lora_tile_a", "lora_tile_g", "lora_tile_r"}, label);
     else
       requireUpdates(graph, {updates == SwiGluUpdates::GateOnly ? "lora_tile_a" : "lora_tile_g"}, label, false);
@@ -660,7 +670,7 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
     // The plain plans' sums of gate and up. On Apple7/8 the up's are its up-with-gate plan's tile's: at one and two
     // rows that is the register tile, whose fp32 tables sum in another order than the plain plan's column tile, past
     // a bf16 unit where a row cancels (gate only, rows 1, up 49: -0.000118 on the column tile, -0.000100 on it).
-    const LinearPlan upSums = linear.calibration().simdgroupMma
+    const LinearPlan upSums = linear.calibration().simdgroupMma && !paired
         ? Linear::plan({{intermediate, hidden}, rows, LinearEpilogue::None},
                        linear.plan(plainUp, rows, LinearEpilogue::UpWithGate).configuration(), FloatOutput::BFloat16)
         : linear.plan(plainUp, rows);
@@ -668,10 +678,12 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
                                 u0 = run(backend, linear, upSums, plainUp, x, {}, label);
     const Corrections dg = corrections(gate, gateUpdate, x, rows), du = corrections(up, upUpdate, x, rows);
     const auto g1 = gateScratch.halves();
-    if (gate.lora)
-      checkUpdate(g0, g1, dg, {}, rows, intermediate, label + " gate");
-    else if (!std::equal(g0.begin(), g0.begin() + uint64_t{rows} * intermediate, g1.begin()))
-      fail(label + ": the unadapted gate changed");
+    if (!paired) {
+      if (gate.lora)
+        checkUpdate(g0, g1, dg, {}, rows, intermediate, label + " gate");
+      else if (!std::equal(g0.begin(), g0.begin() + uint64_t{rows} * intermediate, g1.begin()))
+        fail(label + ": the unadapted gate changed");
+    }
     std::vector<float> intermediateValues(uint64_t{rows} * intermediate);
     for (uint64_t i = 0; i < uint64_t{rows} * intermediate; ++i) {
       const double g = bf16ToFloat(g0[i]) + dg.value[i], u = bf16ToFloat(u0[i]) + du.value[i];
@@ -875,6 +887,189 @@ void gateUpCase(MetalBackend &backend, const Linear &linear, uint32_t rows, uint
   }
   const auto zeros = runValues(backend, linear, plan, zeroUp, &zeroGate, x, {}, label + " B zero");
   if (zeros != plain) fail(label + ": an update whose B is zero changes the pass's rows");
+}
+
+// Exercise the public gate/up entry point, including explicit homogeneous owners.
+void pairedGateUp(MetalBackend &backend) {
+  const Linear linear(backend.capabilities(), Int8Activations::Off, StepKind::Decode);
+  constexpr uint32_t K = 1024, N = 512;
+  struct Case { Fmt format; uint32_t rows; };
+  for (const Case c : {Case{Q4K, 1}, Case{Q4K, 2}, Case{Q80, 2}, Case{Q4K, 3},
+                       Case{Q4K, 8}, Case{Q4K, 16}, Case{Q4K, 24}, Case{Q4K, 32},
+                       Case{Q4K, 33}})
+    for (const bool explicitOwners : {false, true}) {
+      const uint32_t rows = c.rows;
+      Projection gate = projection({tensor(backend, c.format, N, K)}), up = projection({tensor(backend, c.format, N, K)});
+      const Projection bareGate = gate, bareUp = up;
+      const Update dg = attach(backend, gate, 32, {true}, 0.25f);
+      const Update du = attach(backend, up, 64, {true}, 0.25f);
+      Projection zeroGate = bareGate, zeroUp = bareUp;
+      static_cast<void>(attach(backend, zeroGate, 32, {true}, 0.0f));
+      static_cast<void>(attach(backend, zeroUp, 64, {true}, 0.0f));
+      const auto x = activations(rows, K);
+      LinearScratchSize size = linear.scratchSize(gate.shape(), rows);
+      size.include(linear.scratchSize(up.shape(), rows));
+      const uint32_t storage = std::max(linear.storageRows(rows, gate.shape()), linear.storageRows(rows, up.shape()));
+      const Guarded input = rowsOf(backend, x, K, rows, storage);
+      const LinearPlan selected = linear.plan(up, rows, LinearEpilogue::GateUp, &gate);
+      const auto cfg = selected.configuration();
+      const bool eligible = selected.passes().empty() && cfg.oneGateUpPass &&
+          (cfg.tile == LinearTile::GgufColumn || (cfg.tile == LinearTile::GgufRegister && cfg.fp32Table));
+      if (linear.calibration().simdgroupMma && rows == 8 && c.format == Q4K &&
+          (!eligible || cfg.tile != LinearTile::GgufRegister))
+        fail("eight-row Q4_K M1 pair did not select the register tile");
+      const auto runPair = [&](const Projection &g, const Projection &u, bool owners, bool expectPair) {
+        LinearScratchSize runSize = size;
+        if (expectPair) {
+          CommandGraph invalid;
+          const Scratch scratch(backend, size);
+          const Guarded output(backend, uint64_t{storage} * N * 2, 0xFF);
+          test::rejects([&] {
+            linear.addGateUp(invalid, {&g, &u, nullptr},
+                             {input.view.view(0, uint64_t{selected.storageRows()} * K * 2 - 2), {}, output.view,
+                              scratch.bindings()}, rows);
+          }, "projection input", "short input accepted");
+          if (!invalid.dispatches().empty()) fail("short input recorded work");
+        }
+        // The two A products are compact in live rows, not the register tile's padded rows.
+        if (expectPair)
+          runSize.loraDown = uint64_t{rows} * (g.lora.values() + u.lora.values()) * sizeof(uint16_t);
+        const Scratch scratch(backend, runSize);
+        const Guarded gateScratch(backend, uint64_t{storage} * N * 2, 0xFF);
+        const Guarded output(backend, uint64_t{storage} * N * 2, 0xFF);
+        const LinearLoraRows go{rows, &g.lora}, uo{rows, &u.lora};
+        const SwiGluLoraRows groups{.gate = owners ? std::span(&go, 1) : std::span<const LinearLoraRows>{},
+                                    .up = owners ? std::span(&uo, 1) : std::span<const LinearLoraRows>{}};
+        const Projection plainG = withoutUpdate(g), plainU = withoutUpdate(u);
+        CommandGraph graph;
+        linear.addGateUp(graph, {owners ? &plainG : &g, owners ? &plainU : &u, nullptr},
+                         {input.view, gateScratch.view, output.view, scratch.bindings()}, rows, 0, {}, groups);
+        const auto count = [&](std::string_view name) {
+          return std::ranges::count_if(graph.dispatches(), [&](const auto &d) { return d.pipelineName == name; });
+        };
+        if ((count("lora_pair_finish") == 1) != expectPair ||
+            (expectPair && count("gguf_float_few_bf16_bf16") != 1) ||
+            (expectPair && cfg.tile == LinearTile::GgufColumn && count("gguf_column_gate_up_f32") != 1) ||
+            (expectPair && cfg.tile == LinearTile::GgufRegister &&
+             !std::ranges::any_of(graph.dispatches(), [](const auto &d) {
+               return d.pipelineName.starts_with("gguf_decode_sgf_") && d.pipelineName.ends_with("_gu_f32");
+             })))
+          fail("paired gate/up dispatch selection");
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        if (!scratch.intact() || !input.intact() || !gateScratch.intact() || !output.intact())
+          fail("paired gate/up wrote past a buffer");
+        return output.halves();
+      };
+      const auto plain = eligible ? runPair(bareGate, bareUp, false, false) : [&] {
+        // Compare the fallback to the same two unadapted passes. A bare 32+1
+        // pair uses a column up kernel for its tail; UpWithGate uses registers.
+        const Scratch scratch(backend, size);
+        const Guarded gateRows(backend, uint64_t{storage} * N * 2, 0xFF);
+        const Guarded result(backend, uint64_t{storage} * N * 2, 0xFF);
+        CommandGraph graph;
+        const auto prepared = linear.add(graph, {.input = input.view, .output = gateRows.view, .scratch = scratch.bindings()},
+                                         bareGate, linear.plan(bareGate, rows));
+        linear.add(graph, {.input = input.view, .output = result.view, .gateScratch = gateRows.view,
+                           .scratch = scratch.bindings(), .prepared = prepared},
+                   bareUp, linear.plan(bareUp, rows, LinearEpilogue::UpWithGate));
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        return result.halves();
+      }();
+      const auto zero = runPair(zeroGate, zeroUp, explicitOwners, eligible);
+      const auto actual = runPair(gate, up, explicitOwners, eligible);
+      if (!std::equal(plain.begin(), plain.begin() + uint64_t{rows} * N, zero.begin()))
+        fail("gate/up zero updates changed the base result: " + std::to_string(rows) + " rows, " +
+             (eligible ? "paired " : "separate ") + fmtName(c.format));
+      const auto g0 = run(backend, linear, linear.plan(bareGate, rows), bareGate, x, {}, "paired gate base");
+      const auto u0 = run(backend, linear, linear.plan(bareUp, rows), bareUp, x, {}, "paired up base");
+      const auto gc = corrections(gate, dg, x, rows), uc = corrections(up, du, x, rows);
+      for (uint64_t i = 0; i < uint64_t{rows} * N; ++i) {
+        const double g = bf16ToFloat(g0[i]) + gc.value[i], u = bf16ToFloat(u0[i]) + uc.value[i];
+        const double gb = ulpBf16(bf16ToFloat(g0[i])) + gc.bound[i];
+        const double ub = ulpBf16(bf16ToFloat(u0[i])) + uc.bound[i];
+        const double want = u * silu(g);
+        const double bound = std::fabs(silu(g)) * ub + 1.1 * (std::fabs(u) + ub) * gb +
+                             ulpBf16(float(want)) + 1e-3 * std::fabs(want);
+        if (!(std::fabs(bf16ToFloat(actual[i]) - want) <= bound)) {
+          fail("paired gate/up correction at " + std::to_string(i));
+          break;
+        }
+      }
+      static_cast<void>(runPair(bareGate, up, explicitOwners, false));
+      static_cast<void>(runPair(gate, bareUp, explicitOwners, false));
+      if (!explicitOwners && rows <= 2) {
+        const uint32_t padded = std::max(linear.storageRows(33, gate.shape()), linear.storageRows(33, up.shape()));
+        LinearScratchSize fallbackSize = linear.scratchSize(gate.shape(), 33);
+        fallbackSize.include(linear.scratchSize(up.shape(), 33));
+        const Scratch scratch(backend, fallbackSize);
+        const Guarded paddedInput = rowsOf(backend, x, K, rows, padded);
+        const Guarded gateRows(backend, uint64_t{padded} * N * 2, 0xFF);
+        const Guarded result(backend, uint64_t{padded} * N * 2, 0xFF);
+        const Guarded gather(backend, uint64_t{rows} * K * 2, 0xFF);
+        const Guarded indices(backend, uint64_t{rows} * sizeof(uint32_t), 0);
+        const Guarded extra(backend, uint64_t{N} * sizeof(float), 0);
+        const Guarded weight(backend, uint64_t{N} * K * 2, 0);
+        const auto fallback = [&](const Projection &g, const Projection &u, uint32_t chunk,
+                                  const SwiGluLoraRows &groups) {
+          CommandGraph graph;
+          linear.addGateUp(graph, {&g, &u, nullptr},
+                           {paddedInput.view, gateRows.view, result.view, scratch.bindings()}, rows, chunk, {}, groups);
+          if (std::ranges::any_of(graph.dispatches(), [](const auto &d) {
+                return d.pipelineName == "lora_pair_finish";
+              }))
+            fail("ineligible gate/up selected paired finish");
+        };
+        fallback(gate, up, 33, {});
+        Projection biased = gate;
+        biased.lora.segments[0].bias = extra.view;
+        fallback(biased, up, 0, {});
+        Projection dora = gate;
+        dora.lora.segments[0].magnitudeRatio = extra.view;
+        fallback(dora, up, 0, {});
+        Projection replaced = gate;
+        replaced.replacement.slices.push_back({0, N, K, weight.view, {}, false});
+        fallback(replaced, up, 0, {});
+        const LinearLoraRows indexedGate{rows, &gate.lora, indices.view}, uniformUp{rows, &up.lora};
+        const SwiGluLoraRows indexed{.gate = std::span(&indexedGate, 1), .up = std::span(&uniformUp, 1),
+                                     .input = gather.view};
+        fallback(bareGate, bareUp, 0, indexed);
+      }
+    }
+  // A single segment need not cover the projection's output stride. The ordinary
+  // path must preserve the holes rather than treating the segment as a dense pair.
+  {
+    constexpr uint32_t width = 512, stride = 768, rows = 2;
+    BlockWeights gb, ub;
+    gb.segments.push_back(tensor(backend, Q4K, width, K));
+    ub.segments.push_back(tensor(backend, Q4K, width, K));
+    Projection gate(stride, K, std::move(gb)), up(stride, K, std::move(ub));
+    static_cast<void>(attach(backend, gate, 32, {true}));
+    static_cast<void>(attach(backend, up, 32, {true}));
+    LinearScratchSize size = linear.scratchSize(gate.shape(), rows);
+    size.include(linear.scratchSize(up.shape(), rows));
+    const uint32_t storage = std::max(linear.storageRows(rows, gate.shape()), linear.storageRows(rows, up.shape()));
+    const auto x = activations(rows, K);
+    const Guarded input = rowsOf(backend, x, K, rows, storage);
+    const Scratch scratch(backend, size);
+    const Guarded gateRows(backend, uint64_t{storage} * stride * 2, 0xFF);
+    const Guarded output(backend, uint64_t{storage} * stride * 2, 0xFF);
+    CommandGraph graph;
+    linear.addGateUp(graph, {&gate, &up, nullptr},
+                     {input.view, gateRows.view, output.view, scratch.bindings()}, rows);
+    if (std::ranges::any_of(graph.dispatches(), [](const auto &d) { return d.pipelineName == "lora_pair_finish"; }))
+      fail("padded gate/up selected compact pair");
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto g = gateRows.halves(), y = output.halves();
+    for (uint32_t r = 0; r < rows; ++r)
+      for (uint32_t n = width; n < stride; ++n)
+        if (g[uint64_t{r} * stride + n] != kUnwritten || y[uint64_t{r} * stride + n] != kUnwritten) {
+          fail("padded gate/up modified padding");
+          break;
+        }
+    if (!scratch.intact() || !input.intact() || !gateRows.intact() || !output.intact())
+      fail("padded gate/up wrote past a buffer");
+  }
+  section("paired gate/up: compact live scratch, selected tiles, identity, reference and fallback");
 }
 
 void standaloneUpdates(MetalBackend &backend) {
@@ -1581,12 +1776,17 @@ void peftEpilogue(MetalBackend &backend, const Linear &linear) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     const bool epilogue = argc == 3 && std::string_view(argv[2]) == "peft-epilogue";
-    if (argc != 2 && !epilogue) {
-      std::cerr << "usage: lora-projection <production-and-test.metallib> [peft-epilogue]\n";
+    const bool pair = argc == 3 && std::string_view(argv[2]) == "paired-gate-up";
+    if (argc != 2 && !epilogue && !pair) {
+      std::cerr << "usage: lora-projection <production-and-test.metallib> [peft-epilogue|paired-gate-up]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
+      if (pair) {
+        pairedGateUp(backend);
+        return failures ? 1 : 0;
+      }
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
       fp32RegisterTable = linear.calibration().simdgroupMma;
       peftEpilogue(backend, linear);
@@ -1603,6 +1803,7 @@ int main(int argc, char **argv) {
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode), StepKind::Decode);
       float32Head(backend);
       standaloneUpdates(backend);
+      pairedGateUp(backend);
       matrixRepeats(backend);
       adapter(backend);
       for (const float odd : {0x1p-25f, 0x1.8p-25f}) wideUpdate(backend, linear, odd);

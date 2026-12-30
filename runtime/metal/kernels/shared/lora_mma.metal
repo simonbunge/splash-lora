@@ -1,5 +1,5 @@
 // Apple7/8's kernel of lora.metal's lora_tile: the same tile, bindings and
-// epilogues on fp32 simdgroup matrices, a simdgroup per 32 rows x 64 columns.
+// epilogues on fp32 simdgroup matrices, a simdgroup per 8, 16 or 32 rows x 64 columns.
 // The bf16 operands widen exactly; the reduction order differs from MPP.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
@@ -8,13 +8,13 @@
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/sgmatrix.h"
 
-constant constexpr uint kRowBlocks = 4, kColumnBlocks = GGUF_STAGED_COLUMNS / 8;
+constant constexpr uint kColumnBlocks = GGUF_STAGED_COLUMNS / 8;
 
 __attribute__((always_inline)) inline float lora_widen(bfloat v) {
   return as_type<float>(uint(as_type<ushort>(v)) << 16);
 }
 
-template <GgufEpilogue Ep, class Out>
+template <GgufEpilogue Ep, class Out, uint kRowBlocks>
 kernel void lora_tile_mma(device const float *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
                           device const bfloat *b0 [[buffer(2)]], device const bfloat *b1 [[buffer(3)]],
                           device const bfloat *b2 [[buffer(4)]], device const bfloat *aux [[buffer(5)]],
@@ -83,7 +83,15 @@ using LoraTileMmaKernel = void(device const float *, device const bfloat *, devi
                                device const uint *, device const float *, device const float *, device const float *,
                                device const float *, device const float *, device const float *,
                                constant LoraTileParams &, uint2, uint);
-template [[host_name("lora_tile_mma_a")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpNone, bfloat>;
-template [[host_name("lora_tile_mma_a_f32")]] kernel LoraTileMmaKernel<float> lora_tile_mma<EpNone, float>;
-template [[host_name("lora_tile_mma_r")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpResidual, bfloat>;
-template [[host_name("lora_tile_mma_g")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpUpWithGate, bfloat>;
+template [[host_name("lora_tile_mma_a")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpNone, bfloat, 4>;
+template [[host_name("lora_tile_mma_a_f32")]] kernel LoraTileMmaKernel<float> lora_tile_mma<EpNone, float, 4>;
+template [[host_name("lora_tile_mma_r")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpResidual, bfloat, 4>;
+template [[host_name("lora_tile_mma_g")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpUpWithGate, bfloat, 4>;
+template [[host_name("lora_tile_mma8_a")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpNone, bfloat, 1>;
+template [[host_name("lora_tile_mma8_a_f32")]] kernel LoraTileMmaKernel<float> lora_tile_mma<EpNone, float, 1>;
+template [[host_name("lora_tile_mma8_r")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpResidual, bfloat, 1>;
+template [[host_name("lora_tile_mma8_g")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpUpWithGate, bfloat, 1>;
+template [[host_name("lora_tile_mma16_a")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpNone, bfloat, 2>;
+template [[host_name("lora_tile_mma16_a_f32")]] kernel LoraTileMmaKernel<float> lora_tile_mma<EpNone, float, 2>;
+template [[host_name("lora_tile_mma16_r")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpResidual, bfloat, 2>;
+template [[host_name("lora_tile_mma16_g")]] kernel LoraTileMmaKernel<bfloat> lora_tile_mma<EpUpWithGate, bfloat, 2>;

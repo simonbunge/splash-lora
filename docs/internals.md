@@ -1985,8 +1985,12 @@ computes `t = A x` in BF16 scratch, and a
 [`lora_tile` kernel](../runtime/metal/kernels/shared/lora.metal) adds `B t`
 to the FP32 sums before the residual or gated activation and final rounding.
 The head can update FP32 logits in place. Base and differently adapted rows
-can therefore run in the same command. Adapted gate/up projections run
-sequentially and reuse scratch.
+can therefore run in the same command. On short column decodes, eligible
+attention projections retain grouped FP32 sums. With one ordinary adapter
+on both gate and up, eligible column and M1/M2 register kernels keep the
+two sums in FP32 until both corrections are added. This also applies to
+multi-row verification. Padded projections and mixed adapters keep the
+separate passes.
 
 For a supported shared expert, affected layers recompute its dense FFN and
 replace its routed shared rows before the normal combine applies the scalar
@@ -1998,8 +2002,9 @@ linear update path. A dense FFN update or saved FFN replacement disables the
 updates need not disable it.
 
 On Apple7/8, the calibrated SIMD-group MMA path selects `lora_tile_mma`
-rather than `lora_tile`, and the corresponding MMA expert passes apply routed
-updates. These are hardware-specific implementations of the same update,
+rather than `lora_tile`. It uses 8- or 16-row tiles for short decode and
+retains the 32-row tile for larger batches and prefill. The corresponding
+MMA expert passes apply routed updates. These are hardware-specific implementations of the same update,
 not a separate adapter format or a bitwise-equivalence guarantee.
 
 ## Sparse attention

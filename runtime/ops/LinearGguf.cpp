@@ -872,7 +872,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
         gates.front().formatId != segments.front().formatId)
       throw std::invalid_argument("a one-pass register gate/up takes single tensors of one format on Apple7/8");
     const QuantizedSegment &g = gates.front(), &u = segments.front();
-    graph.add(prefix + u.name() + suffix + "_gu",
+    graph.add(kernelInstance(prefix + u.name() + suffix + "_gu", plan.destination()),
               {b.scratch.input, b.scratch.sums, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta,
                b.output, partials, counters},
               GgufDecodeParams{k, config.splits, n, u.columnOffset, 0},
@@ -950,19 +950,20 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   };
   if (gate) {
     const auto [g, u] = onePassTensors(p, *gate);
-    add("gguf_column_gate_up", {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta},
-        u);
+    add(kernelInstance("gguf_column_gate_up", plan.destination()),
+        {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta}, u);
     return;
   }
-  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
+  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None &&
+      (plan.destination() == FloatOutput::BFloat16 || plan.loraSums_)) {
     const SegmentOrder order = heaviestFirst(segments);
     metal::BufferList bindings{b.input};
     const GgufColumnFusedParams params = fusedSegments(
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
         plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_column_fused", std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1},
-              {GGUF_COLUMN_THREADS, 1, 1});
+    graph.add(kernelInstance("gguf_column_fused", plan.destination()), std::move(bindings), params,
+              {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, order);
     return;
   }

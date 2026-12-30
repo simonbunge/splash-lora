@@ -3,6 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/HyperConnection.h"
+#include "metal/abi/LoraPair.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Lora.hpp"
@@ -251,6 +252,7 @@ LinearPlan LinearPlan::sums() const {
   const LinearWorkload w{workload_.matrix, workload_.rows, LinearEpilogue::None};
   if (trellis_) return LinearPlan(w, config_, FloatOutput::Float32, block_);
   LinearPlan plan(w, config_, FloatOutput::Float32);
+  plan.loraSums_ = true;
   plan.rotated_ = rotated_;
   return plan;
 }
@@ -501,11 +503,19 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
                  storage = std::max(rows <= stagedRows ? stagedStorageRows(rows, true) : 0,
                                     rows <= kMatrixGroupRows ? matrixStorageRows(rows) : prefillStorageRows(rows));
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
-  // Updated projections use the scratch in sequence, including gate and up.
   // An fp32 output already provides storage for the base projection's sums.
   if (shape.loraValues || shape.replacement) {
     bound.loraDown = lora::rowsBytes(storage, shape.loraValues);
     if (!shape.float32Output) bound.loraRows = uint64_t{storage} * shape.outputSize * sizeof(float);
+    // Short decode gate/up pairs hold both updates and both base sums at once.
+    if (step_ == StepKind::Decode && shape.loraValues && !shape.float32Output) {
+      const bool reg = calibration_.simdgroupMma && shape.registerFormats;
+      const uint32_t live = std::min(rows, reg ? kMaximumRegisterRows : uint32_t{GGUF_COLUMN_ROWS});
+      // Even one live row can inherit the register tile of its verify chunk.
+      const uint32_t pairRows = reg ? tableTiles(live) * GGUF_TABLE16_ROWS : live;
+      bound.loraDown = std::max(bound.loraDown, 2 * uint64_t{live} * shape.loraValues * sizeof(uint16_t));
+      bound.loraRows = std::max(bound.loraRows, 2 * uint64_t{pairRows} * shape.outputSize * sizeof(float));
+    }
   }
   // The most rows' plan, whose codes and scales the int8 prefill tile holds
   // where it takes the shape's formats.
@@ -562,7 +572,8 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
     requireBytes(b.output, uint64_t{w.rows} * (n / HYPER_CONNECTION_MAXIMUM_STREAMS) * 2, "projection output");
     requireBytes(b.residual, uint64_t{w.rows} * n * 2, "projection normalized");
   } else {
-    requireBytes(b.output, rows * n * elementBytes(selected.destination()), "projection output");
+    const uint64_t outputs = gate && selected.destination() == FloatOutput::Float32 ? 2 * rows * n : rows * n;
+    requireBytes(b.output, outputs * elementBytes(selected.destination()), "projection output");
     if (w.epilogue == LinearEpilogue::Residual) requireBytes(b.residual, rows * n * 2, "projection residual");
   }
   requireBytes(b.gateScratch, selected.gateScratchBytes(), "projection gate scratch");
@@ -711,6 +722,68 @@ uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) co
 void Linear::addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
                        uint32_t rows, uint32_t chunkRows, PreparedInput normalized,
                        const SwiGluLoraRows &owners) const {
+  const auto uniform = [rows](std::span<const LinearLoraRows> group, const Projection &p) -> const ProjectionLora * {
+    if (group.empty()) return p.replacement ? nullptr : &p.lora;
+    if (group.size() != 1 || group[0].count != rows || group[0].indices ||
+        (group[0].replacement && *group[0].replacement))
+      return nullptr;
+    return group[0].update;
+  };
+  const ProjectionLora *g = uniform(owners.gate, *ffn.gate), *u = uniform(owners.up, *ffn.up);
+  const auto ordinary = [](const ProjectionLora *v, const Projection &p) {
+    return v && *v && v->segments.size() == 1 && v->a.inputSize == p.inputSize &&
+           v->a.formatId == GGUF_FMT_BF16 && v->segments[0].b && !v->segments[0].bias &&
+           !v->segments[0].magnitudeRatio && v->segments[0].slot < v->slots &&
+           v->rank % GGUF_STAGED_STEP == 0;
+  };
+  const auto full = [](const Projection &p) {
+    return !p.isTrellis() && !p.planeInputs() && p.blocks().segments.size() == 1 &&
+           p.blocks().segments[0].columnOffset == 0 && p.blocks().segments[0].outputSize == p.outputSize &&
+           !p.blocks().segments[0].isFloat();
+  };
+  const auto &gr = ffn.gate->rotation, &ur = ffn.up->rotation;
+  const bool candidates = step_ == StepKind::Decode && rows && rows <= kMaximumRegisterRows &&
+      (!chunkRows || (chunkRows >= rows && chunkRows <= kMaximumRegisterRows)) &&
+      ordinary(g, *ffn.gate) && ordinary(u, *ffn.up) &&
+      ((!gr && !ur) || (gr && ur && !gr.bits && !ur.bits && gr.block == ur.block && gr.signs.sameView(ur.signs))) &&
+      ffn.gate->inputSize == ffn.up->inputSize && ffn.gate->outputSize == ffn.up->outputSize &&
+      !ffn.gate->replacement && !ffn.up->replacement &&
+      full(*ffn.gate) && full(*ffn.up) &&
+      ffn.gate->blocks().segments[0].kernelFormat() == ffn.up->blocks().segments[0].kernelFormat() &&
+      ffn.gate->destination == FloatOutput::BFloat16 && ffn.up->destination == FloatOutput::BFloat16;
+  if (candidates) {
+    const LinearPlan selected = plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows);
+    const auto config = selected.configuration();
+    if (selected.passes().empty() && config.oneGateUpPass &&
+        (config.tile == LinearTile::GgufColumn || (config.tile == LinearTile::GgufRegister && config.fp32Table))) {
+      const uint32_t n = ffn.up->outputSize, k = ffn.up->inputSize;
+      const uint64_t gtBytes = uint64_t{rows} * g->values() * sizeof(uint16_t);
+      const uint64_t utBytes = uint64_t{rows} * u->values() * sizeof(uint16_t);
+      requireBytes(b.scratch.loraDown, gtBytes + utBytes, "paired LoRA down");
+      requireBytes(b.scratch.loraRows, uint64_t{selected.storageRows()} * 2 * n * sizeof(float), "paired LoRA sums");
+      requireBytes(b.intermediate, uint64_t{rows} * n * sizeof(uint16_t), "paired LoRA output");
+      requireBytes(g->a.plane0, uint64_t{g->values()} * k * 2, "gate LoRA A");
+      requireBytes(u->a.plane0, uint64_t{u->values()} * k * 2, "up LoRA A");
+      requireBytes(g->segments[0].b, uint64_t{n} * g->rank * 2, "gate LoRA B");
+      requireBytes(u->segments[0].b, uint64_t{n} * u->rank * 2, "up LoRA B");
+      const auto gt = b.scratch.loraDown.view(0, gtBytes), ut = b.scratch.loraDown.view(gtBytes, utBytes);
+      LinearPlan sums = selected;
+      sums.destination_ = FloatOutput::Float32;
+      addPlan(graph, {.input = b.normalized, .output = b.scratch.loraRows, .gateScratch = b.gateScratch,
+                      .scratch = b.scratch, .prepared = normalized}, *ffn.up, sums, ffn.gate);
+      const GgufFloatParams aParams{rows, k, {g->values(), u->values()}, {g->values(), u->values()}, {0, 0}, 0};
+      graph.add("gguf_float_few_bf16_bf16", {b.normalized, g->a.plane0, gt, u->a.plane0, ut}, aParams,
+                {(g->values() + u->values()) / GGUF_FLOAT_COLUMNS,
+                 (rows + GGUF_FLOAT_FEW_ROWS - 1) / GGUF_FLOAT_FEW_ROWS, 1},
+                {32 * GGUF_FLOAT_FEW_SPLITS, 1, 1});
+      graph.add("lora_pair_finish",
+                {b.scratch.loraRows, gt, g->segments[0].b, ut, u->segments[0].b, b.intermediate},
+                LoraPairParams{rows, n, g->rank, g->values(), g->segments[0].slot * g->rank,
+                               u->rank, u->values(), u->segments[0].slot * u->rank},
+                {(n + 31) / 32, rows, 1}, {32, 1, 1});
+      return;
+    }
+  }
   if (!owners.separatesGate() && pairs(ffn, rows, chunkRows)) {
     add(graph,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,
