@@ -1,6 +1,4 @@
-"""POST /v1/gpu-share over HTTP: a request sets the share of the time the
-engine keeps the GPU at work, a whole percent from 50 to 100, and the answer
-is the engine's report of it."""
+"""POST /v1/gpu-share over HTTP."""
 
 import concurrent.futures
 import http.client
@@ -20,9 +18,7 @@ from server.protocol import AdapterCommandKind
 class GpuShareTests(HarnessTestCase):
     def post(self, harness, body, headers=None):
         """A POST of `body` as JSON, and its status and body."""
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=3
-        )
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.request(
             "POST",
@@ -90,8 +86,7 @@ class GpuShareTests(HarnessTestCase):
                 self.assertEqual((status, payload["error"]["code"]), (503, code))
 
     def test_a_share_the_engine_has_not_answered_yet_is_accepted(self):
-        # Written to an engine in a long command, which takes it once the
-        # command ends: 202, with the share it takes.
+        # To an engine in a long command, which takes it once the command ends: 202.
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         with mock.patch.object(runtime, "set_gpu_share", return_value=None):
@@ -340,6 +335,25 @@ class AdapterManagementTests(HarnessTestCase):
         self.assertEqual(payload["error"]["code"], "adapter_outcome_unknown")
         self.assertIn("outcome is unknown", payload["error"]["message"])
         self.assertIsNone(response.getheader("Retry-After"))
+
+    def test_mutation_engine_failure_is_not_reported_as_unknown_timeout(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        with tempfile.TemporaryDirectory() as directory:
+            harness.server.lora_root = Path(directory).resolve()
+            with mock.patch.object(
+                runtime,
+                "adapter_command",
+                side_effect=engine_runtime.EngineUnhealthy("native loop failed"),
+                create=True,
+            ):
+                status, _, payload = harness.request(
+                    "POST", "/v1/adapters/unload", {"name": "example"}
+                )
+        self.assertEqual(
+            (status, json.loads(payload)["error"]["code"]),
+            (503, "runtime_unavailable"),
+        )
 
     def test_disabled_and_native_error(self):
         harness = self.harness()

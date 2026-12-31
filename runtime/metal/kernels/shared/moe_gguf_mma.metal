@@ -3,6 +3,7 @@
 // matmul2d runs far below the MMA rate there. A tile runs the 8-, 16-, 24- or 32-row MMAs that hold its live rows, over the
 // tiles of its pass's range (MOE_TILES_*, metal/abi/MoE.h).
 #pragma clang fp reassociate(off)
+#include "metal/kernels/common/clamped_square.h"
 #include "metal/kernels/common/gguf_mma_tile.h"
 #include "metal/kernels/common/gguf_column_tile.h"
 #include "metal/kernels/common/gguf_tile.h"
@@ -119,6 +120,214 @@ template <ushort Rows, uint Count, class Body> inline void moe_mma_grid_column(u
   });
 }
 
+// The column tile of the grid formats (column_dot_rows_independent, Fp4Raw) with each group's values from mma_chunks:
+// a codebook's pair-table entries and, with Codes (after mma_pair_table<F, true>), a nibble-code format's codes found
+// by byte offsets two to a word, with Q4_K's header repacked (mma_meta). The same values in the same chains as
+// gguf_column_tile.h's, where the one-row loops spent 40 instructions a group on IQ4_XS's 16 table addresses and 76
+// on Q4_K's nibbles and halves.
+//
+// K-quants decoded directly here:
+// - Q6_K and Q3_K (kCenteredRaw): decode (code - zero) / Scale into exact halves without per-weight float scaling or
+//   half rounding, and multiply each 16-group's chain by its scale once (same deferred-scale trade-off as Fp4Raw in
+//   gguf_column_tile.h; Q3_K also unpacks its 12 packed scale bytes once per 8-group unit in Q3KMeta).
+// - Q5_K and Q4_K without a code table (gate/up and 8-row down): repack the K4 header once per 8-group unit
+//   (MmaK4Meta) and unpack unsigned codes as fp16 subnormals (code * 2^-24) scaled by 2^24 * s + m (bit-identical to
+//   staged_linear, avoiding quant_nibble_pairs / 1024 + code - 1024 and per-group quant_k4_coef).
+// Other formats, whose decode mma_chunks does not change, run gguf_column_tile.h's.
+template <class F> constant constexpr bool kQ6KRaw = F::Id == GGUF_FMT_Q6K;
+template <class F> constant constexpr bool kQ3KRaw = F::Id == GGUF_FMT_Q3K;
+template <class F> constant constexpr bool kQ5KRaw = F::Id == GGUF_FMT_Q5K;
+template <class F, bool Codes> constant constexpr bool kQ4KSubnormal = !Codes && is_same_v<F, FmtQ4K>;
+template <class F> constant constexpr bool kCenteredRaw = kQ6KRaw<F> || kQ3KRaw<F>;
+template <class F>
+constant constexpr bool kAf3Raw =
+    F::Id == GGUF_FMT_AF3G32 || F::Id == GGUF_FMT_AF3G64 || F::Id == GGUF_FMT_AF3G128;
+template <class F, bool Codes>
+constant constexpr bool kMmaColumnChunks =
+    !kFp4Raw<F, true> && (F::Kind == QuantCodebook || (Codes && kNibbleCodes<F>) || kCenteredRaw<F> || kAf3Raw<F> ||
+                          kQ5KRaw<F> || kQ4KSubnormal<F, Codes>);
+inline half2 q6k_raw_pair(uint2 q, uint f) {
+  const uint at = f == 0 ? q.x << 4 : f == 1 ? q.x : q.x >> (4 * (f - 1));
+  const uint high = f == 3 ? q.y >> 4 : q.y << (8 - 4 * f);
+  return as_type<half2>((at & 0x00F000F0u) | (high & 0x03000300u) | 0x3C003C00u) - half2(1.5h);
+}
+inline half2 q3k_raw_pair(uint2 q, uint f) {
+  const uint low = f == 0 ? q.x << 7 : f == 1 ? q.x << 3 : q.x >> (4 * f - 7);
+  return as_type<half2>((low & 0x01800180u) | ((q.y << (9 - 2 * f)) & 0x02000200u) | 0x3C003C00u) - half2(1.5h);
+}
+inline half2 q5k_raw_pair(uint2 q, uint f) {
+  const uint low = f == 0 ? q.x : q.x >> (4 * f);
+  const uint high = f == 3 ? q.y >> 2 : q.y << (4 - 2 * f);
+  return as_type<half2>((low & 0x000F000Fu) | (high & 0x00100010u));
+}
+inline half2 q4k_raw_pair(uint q, uint f) {
+  return as_type<half2>((f == 0 ? q : q >> (4 * f)) & 0x000F000Fu);
+}
+inline half2 af3_raw_pair(uint2 q, uint f) {
+  const uint low = (f == 0 ? q.x : q.x >> (4 * f)) & 0x00030003u;
+  const uint high = (f == 0 ? q.y << 2 : f == 1 ? q.y : q.y >> (2 * f - 2)) & 0x00040004u;
+  return as_type<half2>(low | high);
+}
+struct Q3KMeta {
+  float d8;
+  uint s0, s1, s2, s3;
+};
+template <class F, bool Codes>
+using ColumnMeta = conditional_t<kQ3KRaw<F>, Q3KMeta,
+                                 conditional_t<kQ5KRaw<F> || kQ4KSubnormal<F, Codes>, MmaK4Meta, MmaMeta<F, Codes>>>;
+template <class F, bool Codes> inline ColumnMeta<F, Codes> column_meta(typename F::Meta mt) {
+  if constexpr (kQ3KRaw<F>) {
+    const float d8 = float(as_type<half>(ushort(mt.x & 0xFFFF))) * 8.0f;
+    const uint t0 = mt.y, t1 = mt.z, t2 = mt.w;
+    return {d8,
+            (t0 & 0x0f0f0f0fu) | ((t2 & 0x03030303u) << 4),
+            (t1 & 0x0f0f0f0fu) | (((t2 >> 2) & 0x03030303u) << 4),
+            ((t0 >> 4) & 0x0f0f0f0fu) | (((t2 >> 4) & 0x03030303u) << 4),
+            ((t1 >> 4) & 0x0f0f0f0fu) | (((t2 >> 6) & 0x03030303u) << 4)};
+  } else if constexpr (kQ5KRaw<F> || kQ4KSubnormal<F, Codes>) {
+    return {mt.x, mt.y & 0x3F3F3F3Fu, (mt.w & 0x0F0F0F0Fu) | ((mt.y >> 2) & 0x30303030u), mt.z & 0x3F3F3F3Fu,
+            ((mt.w >> 4) & 0x0F0F0F0Fu) | ((mt.z >> 2) & 0x30303030u)};
+  } else {
+    return mma_meta<F, Codes>(mt);
+  }
+}
+inline float2 q3k_scale(Q3KMeta m, ushort j) {
+  const uint aux = j < 4 ? (j < 2 ? m.s0 : m.s1) : (j < 6 ? m.s2 : m.s3);
+  const uint pair = aux >> (16u * (j & 1));
+  return m.d8 * float2(float(int(pair & 0xFFu) - 32), float(int((pair >> 8) & 0xFFu) - 32));
+}
+template <class F, ushort Rows, bool Codes, bool DirectDown = false, class RowAt>
+inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
+                                device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
+                                thread float (&sums)[Rows]) {
+  const uint groups = input_size / 32, units = groups / F::MetaGroups;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
+  device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
+  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
+  // Groups and units by 32-bit offsets from the column's first (plane_group), where a 64-bit multiply-add a group
+  // formed each address.
+  const auto header = [&](uint u) { return column_meta<F, Codes>(F::loadMeta(plane_group(tmeta, u, F::MetaBytes))); };
+  typename F::Payload w = F::load(plane_group(tw0, g_begin, F::P0), plane_group(tw1, g_begin, F::P1));
+  ColumnMeta<F, Codes> m = header(g_begin / F::MetaGroups);
+  for (uint g = g_begin; g < g_end; ++g) {
+    // A header for several groups loads at its unit's first, where the last unit's is dead: loaded with the next
+    // payload, it took the place of the one the group's coefficients still read, and the one-row Q4_K loop held both
+    // (8 registers, 12 movs a group).
+    if constexpr (F::MetaGroups > 1)
+      if (g % F::MetaGroups == 0 && g != g_begin) m = header(g / F::MetaGroups);
+    half4 v[8];  // v[i]: elements 4i..4i+3 of the group
+    float2 scale = float2(0.0f);
+    if constexpr (kCenteredRaw<F>) {
+      if constexpr (kQ6KRaw<F>) scale = F::coef(m, ushort(g % F::MetaGroups)).s * 64.0f;
+      else scale = q3k_scale(m, ushort(g % F::MetaGroups));
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        const uint2 q = F::chunk(w, c);
+        if constexpr (kQ6KRaw<F>) {
+          v[c] = half4(q6k_raw_pair(q, 0), q6k_raw_pair(q, 1));
+          v[4 + c] = half4(q6k_raw_pair(q, 2), q6k_raw_pair(q, 3));
+        } else {
+          v[c] = half4(q3k_raw_pair(q, 0), q3k_raw_pair(q, 1));
+          v[4 + c] = half4(q3k_raw_pair(q, 2), q3k_raw_pair(q, 3));
+        }
+      }
+    } else if constexpr (kAf3Raw<F>) {
+      const QuantCoef k = F::coef(m, ushort(g % F::MetaGroups));
+      scale = float2(k.s.x * 0x1p24f, k.m.x);
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        const uint2 q = F::chunk(w, c);
+        v[c] = half4(af3_raw_pair(q, 0), af3_raw_pair(q, 1));
+        v[4 + c] = half4(af3_raw_pair(q, 2), af3_raw_pair(q, 3));
+      }
+    } else if constexpr (kQ5KRaw<F> || kQ4KSubnormal<F, Codes>) {
+      const QuantCoef k = mma_coef<F>(m, ushort(g % F::MetaGroups));
+      const float s = k.s.x * 0x1p24f, bias = k.m.x;
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        if constexpr (kQ5KRaw<F>) {
+          const uint2 q = F::chunk(w, c);
+          v[c] = half4(fma(float4(half4(q5k_raw_pair(q, 0), q5k_raw_pair(q, 1))), float4(s), float4(bias)));
+          v[4 + c] = half4(fma(float4(half4(q5k_raw_pair(q, 2), q5k_raw_pair(q, 3))), float4(s), float4(bias)));
+        } else {
+          const uint q = F::chunk(w, c);
+          v[c] = half4(fma(float4(half4(q4k_raw_pair(q, 0), q4k_raw_pair(q, 1))), float4(s), float4(bias)));
+          v[4 + c] = half4(fma(float4(half4(q4k_raw_pair(q, 2), q4k_raw_pair(q, 3))), float4(s), float4(bias)));
+        }
+      }
+    } else {
+      mma_chunks<F, Codes>(w, m, ushort(g % F::MetaGroups), tl,
+                           [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
+                             v[c] = lo;
+                             v[4 + c] = hi;
+                           });
+    }
+    if (g + 1 < g_end) {
+      w = F::load(plane_group(tw0, g + 1, F::P0), plane_group(tw1, g + 1, F::P1));
+      if constexpr (F::MetaGroups == 1) m = header(g + 1);
+    }
+#pragma unroll
+    for (ushort r = 0; r < Rows; ++r) {
+      // moe_mma_column sends singletons to Rows == 1. Both rows are live here for Rows == 2, so the
+      // IQ4_XS gate/up and direct Q4_K down loops can unroll without a runtime bound.
+      if constexpr (!(Rows == 2 && (DirectDown || (!Codes && is_same_v<F, FmtIQ4XS>)))) {
+        if (r >= rows) break;
+      }
+      device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
+      float sum = 0.0f, xsum = 0.0f, half_sums[2];
+#pragma unroll
+      for (ushort i = 0; i < 8; ++i) {
+        const uint4 q = xr[i / 2];
+        const float4 xv = float4(as_type<bfloat4>(i % 2 ? q.zw : q.xy)), wv = float4(v[i]);
+        sum = sum + wv.x * xv.x;
+        sum = sum + wv.y * xv.y;
+        sum = sum + wv.z * xv.z;
+        sum = sum + wv.w * xv.w;
+        if constexpr (kAf3Raw<F>) xsum += (xv.x + xv.y) + (xv.z + xv.w);
+        if constexpr (kCenteredRaw<F>) {
+          if (i == 3 || i == 7) {
+            half_sums[i / 4] = sum;
+            sum = 0.0f;
+          }
+        }
+      }
+      if constexpr (kCenteredRaw<F>) sum = half_sums[0] * scale.x + half_sums[1] * scale.y;
+      else if constexpr (kAf3Raw<F>) sum = fma(sum, scale.x, xsum * scale.y);
+      (void)xsum;
+      sums[r] += sum;
+    }
+  }
+}
+template <class F, ushort Rows, bool Codes, bool DirectDown = false, class RowInput>
+inline void moe_mma_column(RowInput row_input, uint rows, uint input_size, device uchar *w0, device uchar *w1,
+                           device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
+                           thread float (&sums)[Rows]) {
+  if constexpr (!kMmaColumnChunks<F, Codes>) {
+    column_dot_rows_independent<F, Rows, true>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
+                                               sums);
+  } else if (Rows >= 2 && rows >= 2) {
+    if constexpr (kAf3Raw<F>)
+      column_dot_rows_independent<F, Rows, true>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
+                                                 sums);
+    else
+      moe_mma_column_rows<F, Rows, Codes, DirectDown>(row_input, rows, input_size, w0, w1, meta, column, g_begin,
+                                                      g_end, tl, sums);
+  } else {
+    for (ushort r = 0; r < Rows; ++r) {
+      float one[1] = {0.0f};
+      if (r < rows) {
+        const auto x = row_input(r);
+        moe_mma_column_rows<F, 1, Codes>([&](uint) { return x; }, 1, input_size, w0, w1, meta, column, g_begin, g_end,
+                                         tl, one);
+      }
+      sums[r] = one[0];
+    }
+  }
+}
+
 // Whether a pass's formats (function constants 0 to Count - 1) are all a split format (moe_mma_split_format): its
 // grid holds MOE_MMA_SPLIT times its column tiles.
 template <ushort Rows, uint Count> inline bool moe_mma_split_pass() {
@@ -135,9 +344,9 @@ inline void moe_mma_split_column(uint format, RowInput row_input, uint rows, uin
                                  uint lane, threadgroup half2 *table, thread float (&sums)[GGUF_COLUMN_ROWS]) {
   const uint groups = K / 32, which = lane / kSplitWidth;
   moe_mma_grid_column<Rows, Count>(format, [&](auto f) {
-    column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>(row_input, rows, K, s.w0, s.w1, s.meta,
-                                                        column + lane % kSplitWidth, which * groups / MOE_MMA_SPLIT,
-                                                        (which + 1) * groups / MOE_MMA_SPLIT, table, sums);
+    moe_mma_column<decltype(f), GGUF_COLUMN_ROWS, false>(row_input, rows, K, s.w0, s.w1, s.meta,
+                                                         column + lane % kSplitWidth, which * groups / MOE_MMA_SPLIT,
+                                                         (which + 1) * groups / MOE_MMA_SPLIT, table, sums);
   });
   for (uint r = 0; r < GGUF_COLUMN_ROWS; ++r)
     for (uint width = 16; width >= kSplitWidth; width /= 2) sums[r] += simd_shuffle_down(sums[r], width);
@@ -152,70 +361,54 @@ template <ushort Rows, class Body> inline void moe_mma_live_rows(uint rows, Body
   else body(integral_constant<uint, 4>{});
 }
 
-// The down pass: projection 2 of the tiles' experts over the intermediate into bf16 outputs. Threadgroup (x, y)
-// computes 64 columns of tile y of the pass's range, two simdgroups of 32 columns each.
-template <ushort Rows, uint Shared, typename Params = MoeGgufExpertParams>
-kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
-                                     device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
-                                     device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
-                                     device bfloat *output [[buffer(6)]], device const uint *slots [[buffer(7)]],
-                                     device const float *expert_scales [[buffer(8)]],
-                                     constant Params &params [[buffer(9)]], constant ulong *chunks [[buffer(10)]],
-                                     uint2 group [[threadgroup_position_in_grid]],
-                                     uint simd_lane [[thread_index_in_simdgroup]],
-                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
-  threadgroup half2 tl[kQuantPairTableEntries];
-  constexpr bool adapted = is_same<Params, RoutedLoraDownParams>::value;
-  constant MoeGgufExpertParams &p = [&]() -> constant MoeGgufExpertParams & {
-    if constexpr (adapted) return params.down;
-    else return params;
-  }();
+// A pass over one projection of the tiles' experts, `value` its stored element. Threadgroup (x, y) computes 64 columns
+// of tile y of the pass's range, two simdgroups of 32 columns each.
+template <ushort Rows, uint Shared, uint Projection, class Value>
+inline void moe_mma_projection(device bfloat *input, device const MoeTileDescriptor *tiles,
+                               device const uint *tile_count, device uchar *sw0, device uchar *sw1,
+                               device uchar *smeta, device bfloat *output, device const uint *slots,
+                               device const float *expert_scales, constant MoeGgufExpertParams &p,
+                               constant ulong *chunks, uint2 group, uint simd_lane, uint simd_group,
+                               threadgroup half *stage, threadgroup half2 *tl, Value value) {
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s =
       moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
-                               slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
-  const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 2);
-  const auto finish = [&](uint row, uint column, float value) {
-    if constexpr (adapted)
-      return bfloat(routed_lora_apply(2, tile.first_row + row, tile.expert, column, value * scale,
-                                      params.lora, chunks));
-    else return bfloat(value * scale);
-  };
+                               slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1, smeta);
+  const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, Projection);
   device bfloat *x = input + ulong(tile.first_row) * p.input_size;
   const ulong out = ulong(tile.first_row) * p.output_size;
   const uint origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns, thread_index = simd_group * 32 + simd_lane;
   // A tile of at most GGUF_COLUMN_ROWS live rows runs the column tile (kernels/common/gguf_column_tile.h), as
   // moe_expert_gguf's does: a GEMV in registers without a stage or barrier, where the staged MMA tile's padded 8-row
   // steps and their per-step stage barrier bound a one- or two-row tile, not DRAM. A decode tile of a sparse route
-  // (Qwen3.8-Flash-Next: ten of 512 experts a layer) is almost always such a tile. Only the formats of
-  // moe_mma_column_format, each with its pair table (Q2_0's constant table, NVFP4's and IQ4_NL's codebooks):
-  // measured on M1 Max, the column tile halves these tiles' time on Q2_0 but runs ~11% slower than the staged MMA
-  // on IQ3_XXS, whose heavier weights and dequant outweigh the stage it skips; formats not measured stay on the
-  // staged MMA.
+  // (Qwen3.8-Flash-Next: ten of 512 experts a layer) is almost always such a tile (moe_mma_column_format).
   if (kMmaMoeColumnTiles && moe_mma_q20_pass<2>() && moe_column_tile(tiles, t) && s.format == FmtQ20::Id) {
     float sums[GGUF_COLUMN_ROWS];
     column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
                                              p.input_size / 32, tl, sums);
     for (uint row = 0; row < tile.rows; ++row)
-      output[out + ulong(row) * p.output_size + origin + simd_lane] = finish(row, origin + simd_lane, sums[row]);
+      output[out + ulong(row) * p.output_size + origin + simd_lane] =
+          value(sums[row] * scale, tile.first_row + row, tile.expert, origin + simd_lane);
     return;
   }
   if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
       moe_mma_grid_column_format<Rows>(s.format)) {
-    // The column formats but Q2_0 (moe_mma_grid_column_pass): the grids' constant tables, or NVFP4's and IQ4_NL's
-    // pair tables, which every thread fills first.
+    // For Q4_K the 8-row down tile decodes nibbles directly in both paths, saving the code table
+    // fill, its barrier and the lookups. Larger tiles reuse the table across more rows.
     float sums[GGUF_COLUMN_ROWS];
     moe_mma_grid_column<Rows, 2>(s.format, [&](auto f) {
-      quant_pair_table<decltype(f)>(tl, thread_index, GGUF_STAGED_THREADS);
-      column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; },
-                                                           tile.rows, p.input_size, s.w0, s.w1, s.meta,
-                                                           origin + simd_lane, 0, p.input_size / 32, tl, sums);
+      typedef decltype(f) F;
+      constexpr bool Codes = !(Rows == 8 && is_same_v<F, FmtQ4K>);
+      mma_pair_table<F, Codes>(tl, thread_index, GGUF_STAGED_THREADS);
+      moe_mma_column<F, GGUF_COLUMN_ROWS, Codes, !Codes>(
+          [&](uint r) { return x + ulong(r) * p.input_size; }, tile.rows, p.input_size, s.w0, s.w1, s.meta,
+          origin + simd_lane, 0, p.input_size / 32, tl, sums);
     });
     for (uint row = 0; row < tile.rows; ++row)
-      output[out + ulong(row) * p.output_size + origin + simd_lane] = finish(row, origin + simd_lane, sums[row]);
+      output[out + ulong(row) * p.output_size + origin + simd_lane] =
+          value(sums[row] * scale, tile.first_row + row, tile.expert, origin + simd_lane);
     return;
   }
   moe_mma_live_rows<Rows>(tile.rows, [&](auto fragments) {
@@ -224,9 +417,11 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
     zero(acc);
     moe_mma_formats<2>()(s.format, [&](auto f) {
       typedef decltype(f) F;
-      quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
-      accumulate<F, FM, Rows == 8>(x, s.w0, s.w1, s.meta, p.input_size, origin, stage + simd_group * kSimdgroupStage,
-                                   tl, simd_lane, 0, p.input_size / kStep, acc);
+      constexpr bool Codes = !(Rows == 8 && is_same_v<F, FmtQ4K>);
+      mma_pair_table<F, Codes>(tl, thread_index, GGUF_STAGED_THREADS);
+      accumulate<F, FM, Rows == 8, Codes>(x, s.w0, s.w1, s.meta, p.input_size, origin,
+                                         stage + simd_group * kSimdgroupStage, tl, simd_lane, 0, p.input_size / kStep,
+                                         acc);
     });
     // Reload the tile descriptor after the K loop so the 64-bit output offset and live row count are not held live
     // across accumulate.
@@ -235,9 +430,26 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
                   output + (ulong(dst.first_row) * p.output_size + origin), p.output_size,
                   [&](float v, uint row, uint column) {
                     const sgmatrix::Lane l = sgmatrix::lane_map(simd_lane);
-                    return finish(l.fn + row, origin + l.fm + column, v);
+                    return value(v * scale, dst.first_row + l.fn + row, dst.expert, origin + l.fm + column);
                   });
   });
+}
+// The down pass, into bf16 outputs.
+template <ushort Rows, uint Shared>
+kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                     device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
+                                     device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
+                                     device bfloat *output [[buffer(6)]], device const uint *slots [[buffer(7)]],
+                                     device const float *expert_scales [[buffer(8)]],
+                                     constant MoeGgufExpertParams &p [[buffer(9)]], constant ulong *chunks [[buffer(10)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint simd_lane [[thread_index_in_simdgroup]],
+                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
+  threadgroup half2 tl[kQuantPairTableEntries];
+  moe_mma_projection<Rows, Shared, 2>(input, tiles, tile_count, sw0, sw1, smeta, output, slots, expert_scales, p, chunks,
+                                      group, simd_lane, simd_group, stage, tl,
+                                      [](float v, uint, uint, uint) { return bfloat(v); });
 }
 using MoeExpertGgufMmaDownKernel = void(device bfloat *, device const MoeTileDescriptor *, device const uint *,
                                         device uchar *, device uchar *, device uchar *, device bfloat *,
@@ -252,12 +464,51 @@ template [[host_name("moe_expert_gguf_mma_m32_down_s2")]] kernel MoeExpertGgufMm
 template [[host_name("moe_expert_gguf_mma_m8_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<8, 0>;
 template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<32, 0>;
 
+// An ungated expert's up pass (Mistral 5 Nano's), whose activation goes into the intermediate: the bindings and grid of
+// moe_expert_gguf_m<rows>_up (kernels/shared/moe_gguf.metal).
+template <ushort Rows, class Activation>
+kernel void moe_expert_gguf_mma_up(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                   device const uint *tile_count [[buffer(2)]], device bfloat *output [[buffer(3)]],
+                                   device const uint *slots [[buffer(4)]], device const float *expert_scales [[buffer(5)]],
+                                   constant MoeGgufUpParams &p [[buffer(7)]], constant ulong *chunks [[buffer(8)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint simd_lane [[thread_index_in_simdgroup]],
+                                   uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
+  threadgroup half2 tl[kQuantPairTableEntries];
+  moe_mma_projection<Rows, 0, 1>(input, tiles, tile_count, nullptr, nullptr, nullptr, output, slots, expert_scales, p.up,
+                                 chunks, group, simd_lane, simd_group, stage, tl,
+                                 [](float v, uint, uint, uint) { return bfloat(Activation::value(v)); });
+}
+template [[host_name("moe_expert_gguf_mma_m8_up_s0_relu2c16")]] kernel
+    decltype(moe_expert_gguf_mma_up<8, ClampedSquare>) moe_expert_gguf_mma_up<8, ClampedSquare>;
+template [[host_name("moe_expert_gguf_mma_m32_up_s0_relu2c16")]] kernel
+    decltype(moe_expert_gguf_mma_up<32, ClampedSquare>) moe_expert_gguf_mma_up<32, ClampedSquare>;
+
+template <ushort Rows, uint Shared>
+kernel void moe_expert_gguf_mma_down_lora(
+    device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+    device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
+    device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
+    device bfloat *output [[buffer(6)]], device const uint *slots [[buffer(7)]],
+    device const float *expert_scales [[buffer(8)]], constant RoutedLoraDownParams &params [[buffer(9)]],
+    constant ulong *chunks [[buffer(10)]], constant ulong *adapter_addresses [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
+  threadgroup half2 tl[kQuantPairTableEntries];
+  moe_mma_projection<Rows, Shared, 2>(
+      input, tiles, tile_count, sw0, sw1, smeta, output, slots, expert_scales, params.down, chunks,
+      group, simd_lane, simd_group, stage, tl, [&](float v, uint row, uint expert, uint column) {
+        return bfloat(routed_lora_apply(2, row, expert, column, v, params.lora, adapter_addresses));
+      });
+}
 using MoeExpertGgufMmaDownLoraKernel = void(device bfloat *, device const MoeTileDescriptor *, device const uint *,
     device uchar *, device uchar *, device uchar *, device bfloat *, device const uint *, device const float *,
-    constant RoutedLoraDownParams &, constant ulong *, uint2, uint, uint);
+    constant RoutedLoraDownParams &, constant ulong *, constant ulong *, uint2, uint, uint);
 #define MOE_MMA_DOWN_LORA(R, Shared, Suffix) \
   template [[host_name("moe_expert_gguf_mma_m" #R "_down" Suffix "_lora")]] kernel MoeExpertGgufMmaDownLoraKernel \
-      moe_expert_gguf_mma_down<R, Shared, RoutedLoraDownParams>;
+      moe_expert_gguf_mma_down_lora<R, Shared>;
 MOE_MMA_DOWN_LORA(8, 1, "")
 MOE_MMA_DOWN_LORA(32, 1, "")
 MOE_MMA_DOWN_LORA(8, 2, "_s2")
@@ -402,7 +653,7 @@ inline void moe_expert_gguf_mma_gate_up_tile(device bfloat *input, device const 
                                                table, sums);
     } else if (on_grid) {
       moe_mma_grid_column<Rows, 4>(s.format, [&](auto f) {
-        column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>(row_input, tile.rows, K, s.w0, s.w1, s.meta,
+        moe_mma_column<decltype(f), GGUF_COLUMN_ROWS, false>(row_input, tile.rows, K, s.w0, s.w1, s.meta,
                                                              origin + simd_lane, 0, K / 32, table, sums);
       });
     } else {
@@ -491,6 +742,7 @@ kernel void moe_expert_gguf_mma_gate_up_lora(device bfloat *input [[buffer(0)]],
                                         device const float *expert_scales [[buffer(11)]],
                                         constant RoutedLoraParams &p [[buffer(12)]],
                                         constant ulong *chunks [[buffer(13)]],
+                                        constant ulong *adapter_addresses [[buffer(14)]],
                                         uint2 group [[threadgroup_position_in_grid]],
                                         uint simd_lane [[thread_index_in_simdgroup]],
                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -500,13 +752,13 @@ kernel void moe_expert_gguf_mma_gate_up_lora(device bfloat *input [[buffer(0)]],
       input, tiles, tile_count, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, output, slots, expert_scales,
       p.base, chunks, group, simd_lane, simd_group, stage, tl,
       [&](uint grouped, uint expert, uint projection, uint column, float value) {
-        return routed_lora_apply(projection, grouped, expert, column, value, p, chunks);
+        return routed_lora_apply(projection, grouped, expert, column, value, p, adapter_addresses);
       });
 }
 using MoeExpertGgufMmaGateUpLoraKernel =
     void(device bfloat *, device const MoeTileDescriptor *, device const uint *, device uchar *, device uchar *,
          device uchar *, device uchar *, device uchar *, device uchar *, device bfloat *, device const uint *,
-         device const float *, constant RoutedLoraParams &, constant ulong *, uint2, uint, uint);
+         device const float *, constant RoutedLoraParams &, constant ulong *, constant ulong *, uint2, uint, uint);
 #define MOE_MMA_GATE_UP_LORA(R)                                                                                 \
   template [[host_name("moe_expert_gguf_mma_m" #R "_gate_up_lora")]] kernel MoeExpertGgufMmaGateUpLoraKernel   \
       moe_expert_gguf_mma_gate_up_lora<R, 1, 1>;                                                                \

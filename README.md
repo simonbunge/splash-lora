@@ -2,41 +2,14 @@
 
 [![Splash CI](https://github.com/simonbunge/splash-lora/actions/workflows/ci.yml/badge.svg?branch=m1)](https://github.com/simonbunge/splash-lora/actions/workflows/ci.yml?query=branch%3Am1)
 
-Serve a coding adapter, a chat adapter and the original model from **one loaded
-copy of the base weights**. Each request chooses which to use. You can replace
-an adapter while a response is streaming without restarting Splash or changing
-that response.
+This fork combines hot-swappable LoRA with paperniuk's M1/M2 port of Splash
+1.9.3. Serve multiple adapters and the base model from one loaded copy of the
+weights; each request selects a model ID. For M3 or newer, use this project's
+[main branch](https://github.com/simonbunge/splash-lora/tree/main).
 
-| Mac | Branch | Based on |
-| --- | --- | --- |
-| M3 or newer | [main branch](https://github.com/simonbunge/splash-lora/tree/main) | [Inco’s Splash 1.9.2](https://github.com/incoai/splash/releases/tag/1.9.2) |
-| M1 or M2 | [m1 branch](https://github.com/simonbunge/splash-lora/tree/m1) **(this branch)** | [paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) · 1.9.1-m1 |
+## Run this fork
 
-This community fork combines the shared LoRA implementation with paperniuk’s
-Apple7/8 GPU port. Its Metal kernels apply each request’s adapter to both
-ordinary projections and routed experts on M1/M2. The adapter files, server,
-scheduler and REST API follow the same design as on the M3+ branch. You only need this
-checkout.
-
-## LoRA support
-
-- **Models:** Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B,
-  Qwen4-35B-A3B and Muse Glimmer 1.5-30B. Muse adapters affect the language
-  model, not its vision tower or DFlash assistant. The broader [model list](#models)
-  below describes Splash itself, not the scope of per-request LoRA.
-- **Adapters:** local PEFT directories with `adapter_config.json` and single-file
-  or sharded safetensors. Supported features include DoRA, rsLoRA, aLoRA,
-  expert projections, saved modules and trained token rows. Use an adapter
-  trained for the base you serve. See [compatibility and limits](docs/models.md#adapter-compatibility).
-- **Selection:** `--lora DIR` sets a startup default. `--lora-root DIR` enables
-  local registration, replacement and unload. Registered adapters appear in
-  `/v1/models`; select the adapter in your client's model picker.
-
-## Quick start
-
-Build **this checkout** on macOS 26.4+ with Xcode 26+, Python 3.12–3.14 and a
-[compatible Metal 4 toolchain](docs/README.md). Use `./splash` so you run the
-fork rather than an installed upstream CLI:
+Build from source on macOS 26.4 or later with Xcode and the Metal toolchain:
 
 ```sh
 git clone --branch m1 https://github.com/simonbunge/splash-lora.git
@@ -47,257 +20,309 @@ mkdir -p "$HOME/splash-adapters"
   --lora-root "$HOME/splash-adapters"
 ```
 
-Once Splash prints `Ready`, open another terminal on the same Mac. This example
-assumes a compatible adapter in `$HOME/splash-adapters/code-v1` and no API key.
-For two downloadable adapters and instructions for matching them to the base,
-follow [Serving multiple adapters](docs/models.md#serving-multiple-adapters).
+With a compatible adapter in `$HOME/splash-adapters/code-v1`, register it and
+send a request using its registered name as the `model`:
 
 ```sh
 api=http://127.0.0.1:8000/v1
 curl -sS "$api/adapters" -H 'Content-Type: application/json' \
   -d '{"name":"coding","path":"code-v1"}'
 curl -sS "$api/chat/completions" -H 'Content-Type: application/json' \
-  -d '{"model":"coding",
-       "messages":[{"role":"user","content":"Write a Python function to reverse a list."}]}'
+  -d '{"model":"coding","messages":[{"role":"user","content":"Write a Python function to reverse a list."}]}'
 ```
 
-To hot-swap, repeat the first POST with the same name and a different directory.
-A failed validation leaves the previous version in place. List versions with
-`GET /v1/adapters` or remove a name with `POST /v1/adapters/unload` and
-`{"name":"coding"}`. Requests already using that version keep it until they finish.
+`GET /v1/models` lists the base model, its aliases and registered adapters.
+Replacing or unloading an adapter does not disturb requests already using it.
+See the [LoRA guide](docs/lora.md) for compatibility, management and a
+[multi-adapter walkthrough](docs/lora.md#serving-multiple-adapters).
 
-Management is local only (loopback or Unix socket). Paths are relative to
-`--lora-root`; the API does not upload or download weights. If an API key is
-configured, send it as a bearer token. See [Adapter management](docs/api.md#adapter-management)
-for request fields, deadlines and errors.
+The installation and release information below describes paperniuk's original
+port, **not this LoRA fork**. Its prebuilt CLI and app do not install this fork.
 
-## About Splash
-
-The overview and installation links below describe the upstream projects.
-[paperniuk’s packaged builds](https://github.com/paperniuk/splash/releases) are for the original M1/M2 port.
-Inco’s desktop download and Homebrew package install upstream Splash, not
-this LoRA fork.
+## About the M1/M2 port
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)
+[![Release](https://img.shields.io/github/v/release/paperniuk/splash)](https://github.com/paperniuk/splash/releases/latest)
+[![Stars](https://img.shields.io/github/stars/paperniuk/splash)](#star-history)
 
-**A local inference engine for Apple silicon, built around the model.**
+An unofficial port of [Inco's Splash](https://github.com/incoai/splash) to
+Macs with an M1 or M2 chip. Splash is a local inference engine that serves
+Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Flint,
+Inkling-2-Mini, Ternary Bonsai 2.5, Muse Glimmer 1.5 30B and Mistral 5 Nano to
+coding agents and to any OpenAI or Anthropic compatible client. Official Splash needs an M3 or
+newer; this fork runs the same engine, version 1.9.3, on M1 and M2.
 
-Splash runs coding agents and OpenAI- or Anthropic-compatible applications
-on a single Mac. It combines [DFlash2](https://inco.ai/blog/dflash2/)
-speculative decoding with specialized Metal kernels, continuous batching,
-and automatic memory management.
+**On an M3 or newer, use official Splash:** `brew install incoai/tap/splash`.
+Nothing here is faster there.
 
-Splash reuses cached prefixes across requests and conversations, even under
-memory pressure.
+Project page with the download, benchmarks and FAQ:
+**[paperniuk.com/splash-m1](https://paperniuk.com/splash-m1/)**.
 
-### M1/M2 port credits
+The engine, the models and the draft models are Inco's work. What this fork
+adds:
 
-[paperniuk’s port](https://github.com/paperniuk/splash) adds GPU support for
-M1/M2, including Neural Engine prefill. Use `--disable-ane` for GPU-only
-execution or `--model-dir` to reuse downloaded models. The port reports about
-1.5× faster long-prompt processing with Neural Engine prefill on an M1 Max
-and about 61 tokens/s decoding a code prompt with the 27B MLX 4-bit model.
-These are the port’s measurements, not LoRA benchmarks.
+- **It starts on M1/M2.** Upstream refuses GPUs older than the M3 family.
+- **Metal kernels written for these GPUs.** Upstream's kernels use Apple's
+  matrix library, which runs far below these GPUs' simdgroup matrix rate and
+  hangs the GPU on some GGUF shapes. The kernels here cover the MLX 4-bit
+  checkpoints, GGUF files, attention, the vision encoder and Flash-Next's
+  own kernels.
+- **Neural Engine prefill on M1/M2.** The dense 27B splits each FFN layer of
+  long prompts between the GPU and the Neural Engine, about 1.5x faster
+  prefill on an M1 Max.
+- **Long prompts in short GPU commands.** macOS aborts a GPU command that
+  holds the GPU for too long, and on M1/M2 a full prefill chunk does. Prefill
+  is split, so agent sessions do not end with an engine failure. See
+  [Long prompts](#long-prompts).
+- **A prebuilt release.** One line installs it, with no Xcode, Homebrew or pip.
 
-[@ghisguth](https://github.com/ghisguth) tested the port on an M2 Max and
-contributed GGUF and MLX decode speedups. [@sady4850](https://github.com/sady4850)
-contributed faster long-context attention and Neural Engine prefill from 128 rows.
-[@abssoul](https://github.com/abssoul), [@airiclenz](https://github.com/airiclenz)
-and [@UtmostMaker](https://github.com/UtmostMaker) contributed MoE, scheduler
-and upstream 1.4.1 work.
+Measured on an M1 Max with 64 GB. M1 Pro, M1 Ultra and M2 run the same code,
+and owners of an M1 Ultra and an M2 Max have reported it working.
 
-### Upstream installation (M3 and newer, without this fork)
+## Install
 
-[Download the Splash desktop app](https://github.com/incoai/splash/releases/latest/download/Splash.dmg)
-for an Apple M3 or newer on macOS 26.4 or later, open the disk image and drag
-Splash into Applications.
-
-Install the CLI with [Homebrew](https://brew.sh) and start a model:
-
-```bash
-brew install incoai/tap/splash
-splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M
-```
-
-See recommended models for Macs with [16 GB](docs/performance.md#smaller-ggufs-on-16-gb-macs)
-or [24 GB](docs/performance.md#smaller-ggufs-on-24-gb-macs) of memory.
-
-The first run downloads the model and its matching draft. Later starts reuse
-both. See [storage requirements](docs/server.md#model-storage).
-
-Once it prints `Ready`, leave this terminal open. Open <http://127.0.0.1:8000>
-in your browser, or run an installed coding agent from another terminal:
+Needs macOS 26.4 or later.
 
 ```bash
-splash opencode    # or: splash claude / splash codex / splash hermes / splash pi
+curl -fsSL https://github.com/paperniuk/splash/releases/latest/download/install-m1.sh | sh
+splash-m1 serve --model mlx-community/Qwen3.8-27B-4bit
 ```
 
-For a server started with another `--port`, pass the same `--port` to the agent.
-
-Press Ctrl+C in the server terminal to stop Splash.
-For LM Studio Bionic, follow its [Splash setup guide](https://lmstudio.ai/blog/splash-engine).
-
-## Use the API
-
-OpenAI Chat Completions, Responses and Completions, and Anthropic Messages,
-with streaming, tool calls, JSON Schema output, and base64 images and PDFs:
+This installs the command `splash-m1` and leaves an official `splash` alone.
+The first run downloads the model and its draft and prepares the weights;
+later starts reuse them. Once it prints `Ready`, open
+<http://127.0.0.1:8000>, or start an installed agent from another terminal:
 
 ```bash
-curl http://127.0.0.1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M",
-    "messages": [{"role": "user", "content": "Explain speculative decoding in one sentence."}]
-  }'
+splash-m1 opencode    # or: splash-m1 claude / codex / hermes / pi
 ```
 
-Reasoning follows the model’s default. In Chat, use `"reasoning_effort": "none"`
-to disable it on models with a thinking switch. Flint decides for itself, and
-Inkling-2-Mini may still reason briefly. In Anthropic Messages, use `thinking`.
+Running the same `curl` line again upgrades. Models live in the Hugging Face
+cache and survive upgrades.
 
-[Reasoning settings](docs/server.md#default-reasoning-effort) ·
-[Tool calls](docs/api.md#tool-calls) ·
-[API details](docs/api.md)
+Prefer a window to a terminal? Each release also has `Splash-<version>.dmg`,
+upstream's desktop app with the M1/M2 engine inside. It is not notarized:
+open Splash.app once, then allow it in System Settings, Privacy & Security,
+with Open Anyway. It does not update itself; new versions come from the releases page.
+
+### Uninstall
+
+```bash
+curl -fsSL https://github.com/paperniuk/splash/releases/latest/download/uninstall-m1.sh | sh
+```
+
+This stops a running `splash-m1` and removes the `splash-m1` command, every
+installed version under `~/Library/Application Support/Splash-M1`, and
+Splash.app if it is the M1/M2 build. An official `splash` and its app are
+left alone. Chats, calibration and caches in
+`~/Library/Application Support/Splash` stay unless you add `--data`
+(`... | sh -s -- --data`), since an official Splash uses them too; `--dry-run`
+only lists what would go. Model weights stay in the Hugging Face cache
+(`~/.cache/huggingface/hub`); delete a model's `models--<org>--<name>` folder
+there to free its space.
 
 ## Models
 
-Splash automatically selects a matching DFlash2 draft for each model below.
+| Memory | Model | `--model` | Weights |
+|---|---|---|---|
+| 36 GB or more | Qwen4-35B-A3B, MoE, fastest, 1M context, reads images | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 23 GB |
+| 64 GB | Qwen3.8-Flash-Next, MoE | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 66 GB |
+| 64 GB | Mistral 5 Nano, MoE, reads images ([run by users](https://github.com/paperniuk/splash/pull/217)) | `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | 42 GB |
+| 64 GB | Flint | `unsloth/flint-GGUF:UD-Q4_K_XL` | 25 GB |
+| 36 GB or more | Qwen3.8-27B, dense | `mlx-community/Qwen3.8-27B-4bit` | 15 GB |
+| 36 GB or more | Qwen3.6-35B-A3B, MoE | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20 GB |
+| 36 GB or more | Inkling-2-Mini, MoE, reads images | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 17 GB |
+| 32 GB or more | Muse Glimmer 1.5 30B, reads images and video | `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` | 16 GB |
+| 36 GB or more | Qwen3.8-27B as GGUF, other quants | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` | 17 GB |
+| 24 GB | a smaller GGUF quant | `unsloth/Qwen3.8-27B-GGUF:UD-IQ3_XXS` | |
+| 16 GB | Ternary Bonsai 2, a 27B in 7 GB | `prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0` | 7 GB |
 
-| Model | GGUF example | MLX example |
-| --- | --- | --- |
-| Qwen4-35B-A3B | [`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/tree/main) |
-| Qwen3.8-27B | [`unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit/tree/main) |
-| Muse-Glimmer-1.5-30B | [`meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/main) | [`mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/tree/main) |
-| Qwen3.6-35B-A3B | [`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen3.6-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit/tree/main) |
-| Qwen3.5-122B-A10B (including Ornith-1.5-122B) | [`unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) | [`ornith-ai/Ornith-1.5-122B-MLX-4bit`](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit/tree/main) |
-| Qwen3.8-Flash-Next | [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main) | [`mlx-community/Qwen3.8-Flash-Next-4bit`](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit/tree/main) |
-| Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
-| Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
+The old `incoai/...-Splash` packages no longer load since Splash 1.3; serve
+the MLX checkpoint of the same model instead.
 
-Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
-
-- **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
-  checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
-  Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
-- **[LoRA](docs/models.md#lora-adapters)** · Set a default PEFT adapter with `--lora DIR` or
-  [serve several adapters](docs/models.md#serving-multiple-adapters) with `--lora-root DIR`.
-  Choose the adapter as your client's model. Replace it over the local API without reloading
-  the model or changing an answer already streaming. [M1 Max test cases](docs/validate.md#adapter-hot-swapping).
-- **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
-  or DFlash2 draft from disk or Hugging Face.
-
-[All supported formats](docs/models.md#upstream-model-loading) ·
-Models tested on [16 GB](docs/performance.md#smaller-ggufs-on-16-gb-macs) and
-[24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)
-
-To serve local files offline, point Splash at a GGUF file or model directory:
+Everything here but Mistral 5 Nano was measured on a 64 GB Mac. On 32 GB, Muse Glimmer was run
+with `--language-only` ([by a user, on an M2 Max](https://github.com/paperniuk/splash/pull/192)).
+The memory column for the 27B and 35B rows is upstream's requirement. Qwen4-35B-A3B keeps its 11 GB per-layer
+embedding table on the SSD and runs in about 27 GB; on a 32 GB M1 Pro with
+`iogpu.wired_limit_mb=28000`, UD-IQ4_XS on 1.8.2-m1.1
+[ran at 95 to 101 tok/s on short prompts and 43 to 56 tok/s at 58K to 90K tokens](https://github.com/paperniuk/splash/issues/189).
+1.7.7-m1.1 fixes decode that slowed several times over on 32 GB Macs under
+memory pressure ([#128](https://github.com/paperniuk/splash/issues/128)).
+Flash-Next fits a 64 GB Mac because
+its 27 GB per-layer embedding table stays on the SSD and is read as needed;
+the experts stay in memory. Bonsai was run with memory capped to
+11 GB, where it starts with a 28K context; a stock 16 GB Mac gives the GPU
+about 10.7 GB, slightly too little, so raise the limit first:
 
 ```bash
-splash serve --model local/qwen \
-  --model-dir /models/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf \
-  --draft-model /models/Qwen3.8-27B-DFlash2
+sudo sysctl iogpu.wired_limit_mb=12288   # resets at reboot
+splash-m1 serve --model prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0 --language-only
 ```
 
-This prepares local files without contacting the Hub; `--model` is the name
-reported by the API. Omit `--draft-model` to use the family's draft from the
-Hub cache, or add `--mmproj /models/mmproj-BF16.gguf` for a GGUF's vision.
-See [local model files](docs/models.md#local-model-files) for details.
+`--language-only` skips vision and saves its memory. Reports from 16, 24 and
+32 GB Macs are welcome.
 
-## Settings
+## Speed on an M1 Max
 
-Splash sizes memory and context automatically. Qwen4 and Muse Glimmer support
-up to 1,048,576 tokens when memory permits. To override a setting, pass it to
-`splash serve`.
+M1 Max, 32-core GPU, 64 GB, release 1.9.3-m1 unless noted below, temperature 0,
+up to 400 tokens on a short prompt. Decode in tok/s, one request / two at once:
 
-| Option | Purpose |
-| --- | --- |
-| `--max-memory 28G` | Cap Metal memory use. |
-| `--idle-release off` | Keep the model loaded while idle (default timeout: 10m). |
-| `--max-context 100K` | Set the context limit. |
-| `--max-concurrent-requests 16` | Answer up to 16 requests at once. Default: 4, at most 64. |
-| `--language-only` | Skip vision and serve text only. |
-| `--kv-format` | INT8 (default), BF16, or [4-bit](docs/server.md#kv-cache-precision). |
-| `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
-| `--prefill-bound-ms 1000` | On M1/M2, bound each prefill GPU command buffer. The default is 2000 ms (`SPLASH_PREFILL_BOUND_MS`). After a macOS display-stall abort (`ImpactingInteractivity`), the engine switches to bounding whole commands, then halves the bound on subsequent aborts down to 500 ms. `--prefill-mode full` disables the time bound. `/status` reports the bound as `scheduler.prefill_bound_ms`. |
-| `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
-| `--activations bf16` | Use BF16 activations. |
-| `--disable-ane` | Prefill on the GPU alone. |
-| `--ane-ffn-share 0.35 --ane-ffn-minimum-rows 520` | On M1/M2, set the Neural Engine's share of the prefill FFN and the least rows it takes. Splash calibrates by default. A fixed share defaults to 256 rows. A share of `0` keeps the FFN on the GPU. |
-| `--max-cache-disk 16G` | Cap the SSD cache (auto: up to 32 GiB). Use `0` to disable. |
-| `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
+| Model | 1 request | 2 requests |
+|---|---:|---:|
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 155 | 210 |
+| `mlx-community/Qwen4-35B-A3B-4bit` | 134 | 191 |
+| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 96 | 113 |
+| `unsloth/flint-GGUF:UD-Q4_K_XL` | 77 | 94 |
+| `mlx-community/Qwen3.8-27B-4bit` | 61 | 72 |
+| `unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_M` | 55 | 67 |
+| `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 78 | 105 |
+| `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` | 53 | 64 |
 
-Qwen4-35B-A3B, Inkling-2-Mini and Muse Glimmer default to BF16 activations.
-Other models use `auto`. Eligible models use the Neural Engine for prefill
-when faster.
+Prose is slower than code because the draft model guesses fewer tokens, and the
+numbers move by several percent with the text of the answer. On 20 other
+prompts both Qwen4 builds wrote at about 125 tok/s.
+Flint was measured on 1.5.0-m1 with its fork pull request and the 27B MLX on
+1.7.0-m1. The first token of a cold 20K-token Qwen4 prompt takes about 18 s.
+`--kv-format nvfp4` (4-bit KV) holds about 71% more Qwen4
+tokens in the same memory and decodes at the same speed on M1.
+`--gpu-share 60` limits GPU use and decodes Qwen4 at about half the speed.
+Since 1.7.7, Qwen4-35B-A3B and Flash-Next
+keep their state at the end of a reply, so an agent's next turn does not
+read the reply again.
+Flash-Next ran with `--weights auto`, which stores its 16-bit projections as
+Q8_0; without it they stay as the file stores them, and 1.7.4-m1
+decoded 74 / 90 tok/s. Inkling-2-Mini reasons even with reasoning
+off, so give it room in `max_tokens`. With four requests at once the 27B MLX
+decodes 80 tok/s in total.
 
-The server listens on localhost without authentication by default. For LAN
-access, authentication, browser apps on other origins, and other options, see
-[server configuration](docs/server.md#server-configuration) or
-`splash serve --help`.
-[Concurrent requests](docs/server.md#many-requests-at-once) ·
-[KV precision](docs/server.md#kv-cache-precision) ·
-[SSD cache](docs/server.md#ssd-cache) ·
-[Advanced memory settings](docs/server.md#memory-and-context)
+The 27B reads a cold 16K prompt at about 225 tok/s with the Neural Engine.
+In a replayed agent session that grows to 128K of context, prompt reading
+averaged 175 tok/s up to 32K, 119 at 64K, 91 at 96K and 73 at 128K, and
+decode 25, 26, 21 and 17 tok/s. Splash keeps the prompt in a prefix cache,
+so an agent's next turn reads only what is new while that cache is kept.
 
-## Performance
+On an M2 Max, [a user measured](https://github.com/paperniuk/splash/issues/5)
+the same kind of session at about 204 tok/s of prompt reading up to 32K and 79 at
+128K.
 
-Selected SPEED-Bench coding prompts over HTTP on M5 Pro:
+Method and the other numbers are in the
+[release notes](https://github.com/paperniuk/splash/releases).
 
-- **Splash 1.0** measured the 35B and 27B on a 16-core GPU with 48 GB. Ratios are against the next-fastest engine in the launch benchmark.
-- **Splash 1.4.0** measured Flash-Next Q2_0 on a 20-core GPU with 64 GB. Ratios are against Strata serving the same GGUF.
+## Flags that behave differently on M1/M2
 
-| Metric | Qwen3.6-35B-A3B | Qwen3.8-27B | Qwen3.8-Flash-Next |
-| --- | ---: | ---: | ---: |
-| Decode · short prompt | 210 tok/s (1.7×) | 74 tok/s (2.0×) | 95 tok/s (1.3×) |
-| Prefill · 32K prompt | 2,011 tok/s (1.3×) | 363 tok/s (1.2×) | 1,312 tok/s (1.3×) |
-| Cached time to first token · 32K replay | 123 ms (6.6×) | 282 ms (7.3×) | 171 ms (212×) |
-| Aggregate decode · 4 concurrent short prompts | 357 tok/s (2.0×) | 170 tok/s (3.9×) | 171 tok/s (2.4×) |
+Upstream's README describes every flag. These matter more here.
 
-[Launch benchmarks](https://inco.ai/blog/splash/) ·
-[Flash-Next benchmark](https://github.com/incoai/splash/releases/tag/1.4.0) ·
-[Run benchmarks locally](docs/validate.md#local-benchmarks) ·
-[Compare engines on your Mac](docs/validate.md#speed-against-other-engines)
+### Long prompts
 
-### GGUF against llama.cpp
+`--prefill-mode bounded` is the default: every GPU command buffer of a
+prefill stays within 2 seconds (`--prefill-bound-ms`). When a command holds
+the GPU for too long while the display needs it, macOS aborts it
+(`ImpactingInteractivity`) and the engine restarts with the bound halved,
+down to 500 ms.
 
-Same Unsloth UD-Q4_K_M weights on Metal. Decode speed in tok/s:
+Do not pass `--prefill-mode full` on M1/M2. It restores upstream's behaviour,
+which is what gets aborted. Keep `--prefill-bound-scope` at its default,
+`buffer`: `command` bounds whole commands instead, and on an M2 Max
+`buffer` read prompts 9 to 36% faster. The engine switches to `command` by
+itself after an abort, only when it has to.
 
-| Model | Engine | M5 Pro, 20-core GPU | M3 Max, 40-core GPU |
-| --- | --- | ---: | ---: |
-| 27B | llama.cpp | 16 | 17 |
-| | llama.cpp with MTP | 27 | 20 |
-| | **Splash** | **74** | **92** |
-| 35B-A3B | llama.cpp | 69 | 66 |
-| | **Splash** | **175** | **209** |
+### Neural Engine
 
-That is **2.5–3.2×** as fast on the 35B and **4.5–5.3×** on the 27B
-(**2.7–4.6×** against MTP).
+The dense 27B prefills with the Neural Engine by default. The first start
+measures it against the GPU and remembers the split; MoE models run their
+prefill on the GPU only, as upstream. `--disable-ane` keeps everything on
+the GPU.
 
-**Closely matches llama.cpp's predictions.**
+Since 1.7.0-m1 the first start also times prefill as a pair of chunks, the
+Neural Engine on one while the GPU runs the other, and uses it for prompts
+of 769 tokens and more: about 15% faster on a 16K prompt on an M1 Max. This
+first start takes about 5 minutes on the 27B; later starts reuse the result.
+`--ane-ffn-share` still sets a share by hand.
 
-| Next-token agreement ↑ | 27B | 35B-A3B |
-| --- | ---: | ---: |
-| llama.cpp: CPU vs. GPU | 97.8% | 96.5–96.9% |
-| llama.cpp: single-token vs. batched | 99.65–99.75% | 97.95% |
-| **Splash vs. llama.cpp** | **99.30–99.45%** | **97.83–98.14%** |
+### `--kv-format bf16`
 
-The next-token comparison used BF16 KV and `--disable-ane`.
-[Benchmark details](docs/performance.md#gguf-against-llamacpp)
+Keep the default INT8 cache unless you are comparing quality. BF16 takes
+twice the memory, and in a 128K agent session on an M1 Max it read prompts
+2 to 4% slower and decoded up to 8% slower.
 
-## Design
+## LoRA adapters
 
-Each supported model pairs a trained DFlash2 draft with Metal kernels for its
-shapes. The runtime, scheduler, cache, and API are shared. Weights are
-converted to the kernels' layouts as they load, with no copy on disk. Upstream
-packages ship precompiled kernels; the source build above compiles them locally.
-[How Splash works](https://inco.ai/blog/splash/)
+Use `--lora /path/to/adapter` to set a startup default or `--lora-root` to
+enable live registration. The base weights are unchanged. See the
+[LoRA guide](docs/lora.md) for supported formats, layers and models.
 
-## More
+The original M1/M2 port measured a rank-16 attention and feed-forward adapter
+on an M1 Max at 16 to 18% lower decode speed on Qwen4-35B-A3B and 6 to 11%
+lower on Qwen3.8-27B. On the 27B, an adapter that changes the feed-forward
+layers also keeps affected work off the Neural Engine.
 
-- [What’s new in Splash 1.9.1](docs/release-notes/1.9.1.md)
-- [Documentation](docs/README.md): configuration, API, internals, building, and testing.
-- Report LoRA issues in this repository. For issues reproducible on unmodified
-  [Splash for M1/M2](https://github.com/paperniuk/splash/issues), use the port’s tracker.
-- [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from
-  llama.cpp; see [third-party notices](THIRD_PARTY_NOTICES). Model weights keep their own licenses.
+## API and settings
+
+OpenAI Chat Completions, Responses and Anthropic Messages run on
+`127.0.0.1:8000`, with streaming, tool calls, images and PDFs.
+`./splash serve --help` lists the options. Registered adapters add model IDs
+and management endpoints to the upstream API. `--max-context` can go past a
+model's native window with YaRN (`--yarn-factor`).
+
+Reasoning is turned off per request with `"reasoning_effort": "none"`.
+See the [API reference](docs/api.md) for model IDs and request details.
+
+## Build from source
+
+See [Run this fork](#run-this-fork) above. Paperniuk's separate
+`apple7-m1-1.9.3` branch contains the original port without this fork's
+hot-swapping features.
+
+## Status
+
+- Stable: [1.9.3-m1](https://github.com/paperniuk/splash/releases/latest),
+  upstream 1.9.3 plus the M1/M2 work. New in 1.9.3-m1: Mistral 5 Nano runs,
+  text and images (#217 by @CarloArpini). Qwen4, Flash-Next and Inkling-2-Mini
+  take 4 to 6% less time a step with one request (#214 by @joelwebb), and MoE
+  files in IQ3, IQ2, MXFP4 and IQ4_XS run faster (#217, #219 by @sady4850).
+- New in 1.9.2-m1.1: Inkling-2-Mini reads
+  a 120K prompt in 260 s instead of 303 (#211, #212 by @tristanazote-star),
+  Qwen4 reads prompts about 4% faster (#206 by @CarloArpini) and Qwen4 GGUF
+  writes a little faster with three or four requests at once (#208 by
+  @brobert1984). `--ane-ffn-share` no longer stops the start (#210).
+- New in 1.9.2-m1: Muse Glimmer 1.5 writes about 13% faster (#201 by
+  @tvillaluz), Qwen4 about 7% and 11% with four requests at once (#204 by
+  @CarloArpini helped), Qwen3.8-27B reads long prompts about 5% faster,
+  experts in Q6_K, Q5_K and Q3_K files run faster (#203 by @brobert1984), and
+  decode should no longer slow down on Macs with a lot of memory in use (#177,
+  #202 by @CarloArpini).
+- New in 1.9.1-m1: Muse Glimmer 1.5 30B runs (text, images, video and DFlash2
+  draft), with an opt-in 4-bit KV cache (`--kv-format q4_gs32_zpf16`). Up to
+  64 requests run at once (was 8); the default stays 4. The port to 1.9.0 is
+  by @CarloArpini (#192).
+- Known gap: I tested this release on a 64 GB M1 Max only, not on smaller
+  Macs or an M2, and Muse Glimmer only with text. Mistral 5 Nano was run by
+  users on M1 Max Macs with 64 GB, not by me.
+
+Problems on M1/M2 belong in [this fork's issues](https://github.com/paperniuk/splash/issues),
+not upstream's.
+
+## Star history
+
+![Stars of paperniuk/splash over time, with its releases marked](.github/star-history/stars.svg)
+
+## Credits
+
+Splash is built by [Inco](https://github.com/incoai/splash); the
+[launch post](https://inco.ai/blog/splash/) explains its design. If this port
+is useful to you, please star the original too. The installer is based on
+npanj's `install-q8.sh`. [@ghisguth](https://github.com/ghisguth) tested
+the port on an M2 Max and contributed most of its decode speedups: GGUF Q4_0,
+the K-quant and MLX decode kernels and fewer decode passes.
+[@sady4850](https://github.com/sady4850) contributed the faster long-context
+attention and Neural Engine prefill from 128 rows,
+[@wtfsayo](https://github.com/wtfsayo) the Neural Engine pair of chunks and
+faster MLX 4-bit decode, [@abssoul](https://github.com/abssoul) Flint and the small MoE tiles, and
+[@airiclenz](https://github.com/airiclenz) and
+[@UtmostMaker](https://github.com/UtmostMaker) scheduler and upstream port work,
+and [@brobert1984](https://github.com/brobert1984) found and fixed the slow
+decode on 32 GB Macs.
+
+Apache-2.0, see [LICENSE](LICENSE); the GGUF kernels include MIT-licensed
+material from llama.cpp, see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+Model weights keep their own licenses.

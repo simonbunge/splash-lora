@@ -173,15 +173,16 @@ void AdapterRegistry::pin(const std::string &name, uint64_t lease, uint64_t expi
   if (adapter)
     accept({adapter->addedTokens(), adapter->firstAddedToken(), adapter->fingerprint()});
   else
-    accept({s.startup->addedTokens, s.startup->firstAddedToken, std::nullopt});
+    accept({s.startup->addedTokens, s.startup->firstAddedToken,
+            s.startup->version.empty() ? std::nullopt : std::optional<std::string_view>(s.startup->version)});
   s.requireTime(deadline);
   if (expiry <= s.unixMicros()) throw std::invalid_argument("adapter lease has expired");
   if (!s.leases.emplace(lease, State::Lease{std::move(adapter), expiry}).second)
     throw std::invalid_argument("adapter lease already exists");
 }
 
-void AdapterRegistry::release(uint64_t lease, uint64_t deadline) {
-  state_->requireTime(deadline);
+void AdapterRegistry::release(uint64_t lease, uint64_t) {
+  // Cleanup is idempotent even when the command reaches the engine late.
   state_->leases.erase(lease);
 }
 

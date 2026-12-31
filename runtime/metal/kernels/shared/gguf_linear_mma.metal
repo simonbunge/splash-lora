@@ -22,18 +22,16 @@ kernel void gguf_decode_mma(device bfloat *input [[buffer(0)]], device uchar *w0
   threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
   threadgroup uint arrival;
   const uint per = p.input_size / kStep / p.splits, origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns,
-             column0 = p.out_offset + origin;
+             column0 = p.out_offset + group.x * GGUF_TILE_COLUMNS;
   float2 acc[FN][FM];
   zero(acc);
   accumulate<F, FM>(input, w0, w1, meta, p.input_size, origin, stage + simd_group * kSimdgroupStage, tl, simd_lane,
                     group.y * per, (group.y + 1) * per, acc);
-  store_sums<Rows>(acc, sgmatrix::lane_map(simd_lane), p.splits, group.y, partials,
+  store_sums<Rows>(acc, sgmatrix::lane_map(simd_lane), simd_group, p.splits, group.y, partials,
                    counters + p.out_offset / GGUF_TILE_COLUMNS + group.x, p.out_stride, column0, thread_index, &arrival,
                    [&](uint row, uint column, float v) {
                      const ulong o = ulong(row) * p.out_stride + column0 + column;
-                     if constexpr (Ep == EpResidual) v += float(aux[o]);
-                     if constexpr (Ep == EpUpWithGate) v = float(bfloat(v)) * splash_silu(float(aux[o]));
-                     output[o] = Out(v);
+                     output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
                    });
 }
 template <class Out>
@@ -48,7 +46,8 @@ using GgufDecodeMmaKernel = void(device bfloat *, device uchar *, device uchar *
   GGUF_DECODE_MMA(F, f, 32, ep, Ep, Out)
 #define GGUF_DECODE_MMA_FORMAT(F, f)                                                                           \
   GGUF_DECODE_MMA_ROWS(F, f, a, EpNone, bfloat) GGUF_DECODE_MMA_ROWS(F, f, a_f32, EpNone, float)               \
-  GGUF_DECODE_MMA_ROWS(F, f, r, EpResidual, bfloat) GGUF_DECODE_MMA_ROWS(F, f, g, EpUpWithGate, bfloat)
+  GGUF_DECODE_MMA_ROWS(F, f, r, EpResidual, bfloat) GGUF_DECODE_MMA_ROWS(F, f, g, EpUpWithGate, bfloat)      \
+  GGUF_DECODE_MMA_ROWS(F, f, c, EpClampedSquare, bfloat)
 QUANT_FORMATS(GGUF_DECODE_MMA_FORMAT)
 #undef GGUF_DECODE_MMA_FORMAT
 #undef GGUF_DECODE_MMA_ROWS
@@ -80,7 +79,7 @@ constant uint kMmaFusedFormat2 [[function_constant(2)]];
     device uchar *w1 = s == 0 ? w1a : s == 1 ? w1b : w1c;                                                         \
     device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;                                                          \
     const uint local = group.x - (s == 0 ? 0 : s == 1 ? t0 : t1), per = p.input_size / kStep / p.splits;          \
-    const uint origin = local * GGUF_TILE_COLUMNS + simd_group * kColumns, column0 = p.offset[s] + origin;         \
+    const uint origin = local * GGUF_TILE_COLUMNS + simd_group * kColumns, column0 = p.offset[s] + local * GGUF_TILE_COLUMNS; \
     const uint thread_index = simd_group * 32 + simd_lane;                                                        \
     float2 acc[FN][R / 8];                                                                                        \
     zero(acc);                                                                                                    \
@@ -88,7 +87,7 @@ constant uint kMmaFusedFormat2 [[function_constant(2)]];
     accumulate_any<R / 8>(p.fmt[s], formats, input, w0, w1, meta, p.input_size, origin,                         \
                           stage + simd_group * kSimdgroupStage, tl, thread_index, GGUF_STAGED_THREADS, simd_lane,  \
                           group.y * per, (group.y + 1) * per, acc);                                               \
-    store_sums<R>(acc, sgmatrix::lane_map(simd_lane), p.splits, group.y, partials,                                \
+    store_sums<R>(acc, sgmatrix::lane_map(simd_lane), simd_group, p.splits, group.y, partials,                    \
                   counters + p.offset[s] / GGUF_TILE_COLUMNS + local, p.out_stride, column0, thread_index, &arrival, \
                   [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
   }
@@ -97,7 +96,10 @@ GGUF_DECODE_MMA_FUSED(8) GGUF_DECODE_MMA_FUSED(16) GGUF_DECODE_MMA_FUSED(24) GGU
 #undef GGUF_SEGMENT
 
 // The prefill kernels: grid (64-row tiles of the chunk, column tiles of the segment), four simdgroups; the residual
-// and gate kernels read aux at buffer 5, the plain one binds none (as gguf_prefill_*).
+// and gate kernels read aux at buffer 5, the plain one binds none (as gguf_prefill_*). An element's offset is 32-bit
+// from the tile's first (its row is below 64): with a 64-bit address each, the 32 elements a lane stores set the
+// kernels' registers (89, against 79-85 in their K loops), and the 2048-row chunks of Q6_K 8192 x 256, whose K is 8
+// steps, ran 2.7% slower on an M1 Pro.
 template <class F, GgufEpilogue Ep, class Out = bfloat>
 inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
                              device Out *output, device bfloat *aux, constant GgufPrefillMmaParams &p, uint2 group,
@@ -106,10 +108,13 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
   const uint stride = p.out_stride;
   const uint first = group.x * kPrefillRows, rows = p.rows > first ? p.rows - first : 0;
   const uint origin = group.y * GGUF_TILE_COLUMNS;
+  const ulong tile = ulong(first) * stride + p.out_offset + origin;
+  device Out *out = output + tile;
+  device bfloat *in = Ep == EpNone ? aux : aux + tile;
   prefill_tile<F>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, origin, rows, stage, tl, simd_lane,
                   simd_group, [&](uint row, uint column, float v) {
-                    const ulong o = ulong(first + row) * stride + p.out_offset + origin + column;
-                    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
+                    const uint o = row * stride + column;
+                    out[o] = gguf_epilogue<Ep, Out>(v, in, o);
                   });
 }
 #define GGUF_PREFILL_MMA_BUFFERS(Out)                                                                              \
@@ -137,7 +142,8 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
   }
 #define GGUF_PREFILL_MMA_FORMAT(F, f)                                                                              \
   GGUF_PREFILL_MMA(F, f, a, bfloat) GGUF_PREFILL_MMA(F, f, a_f32, float)                                           \
-      GGUF_PREFILL_MMA_EPILOGUE(F, f, r, EpResidual) GGUF_PREFILL_MMA_EPILOGUE(F, f, g, EpUpWithGate)
+      GGUF_PREFILL_MMA_EPILOGUE(F, f, r, EpResidual) GGUF_PREFILL_MMA_EPILOGUE(F, f, g, EpUpWithGate)              \
+      GGUF_PREFILL_MMA_EPILOGUE(F, f, c, EpClampedSquare)
 QUANT_FORMATS(GGUF_PREFILL_MMA_FORMAT)
 #undef GGUF_PREFILL_MMA_FORMAT
 
@@ -199,7 +205,8 @@ inline void gguf_prefill_mma_split(device bfloat *input, device uchar *w0, devic
   }
 #define GGUF_PREFILL_MMA_SPLIT_FORMAT(F, f)                                                                        \
   GGUF_PREFILL_MMA_SPLIT(F, f, a, EpNone, bfloat) GGUF_PREFILL_MMA_SPLIT(F, f, a_f32, EpNone, float)               \
-      GGUF_PREFILL_MMA_SPLIT(F, f, r, EpResidual, bfloat) GGUF_PREFILL_MMA_SPLIT(F, f, g, EpUpWithGate, bfloat)
+      GGUF_PREFILL_MMA_SPLIT(F, f, r, EpResidual, bfloat) GGUF_PREFILL_MMA_SPLIT(F, f, g, EpUpWithGate, bfloat)    \
+      GGUF_PREFILL_MMA_SPLIT(F, f, c, EpClampedSquare, bfloat)
 QUANT_FORMATS(GGUF_PREFILL_MMA_SPLIT_FORMAT)
 #undef GGUF_PREFILL_MMA_SPLIT_FORMAT
 #undef GGUF_PREFILL_MMA_SPLIT

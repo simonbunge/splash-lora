@@ -49,7 +49,9 @@ kernel void lora_tile_mma(device const float *sums [[buffer(0)]], device const b
 #pragma unroll
       for (uint j = 0; j < kRowBlocks; ++j) {
         device const bfloat *row = x + ulong(8 * j) * p.lora.t_stride + k;
-        values[j] = float2(lora_widen(row[0]), lora_widen(row[p.lora.t_stride]));
+        const uint r = row0 + 8 * j;
+        values[j] = float2(r < p.rows ? lora_widen(row[0]) : 0.0f,
+                           r + 1 < p.rows ? lora_widen(row[p.lora.t_stride]) : 0.0f);
       }
 #pragma unroll
       for (uint i = 0; i < kColumnBlocks; ++i) {

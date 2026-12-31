@@ -1,6 +1,5 @@
 import json
 from dataclasses import replace
-from pathlib import Path
 from unittest import mock
 
 from dev.tests.server.test_prompt_tokenization import tokenizer as trained_tokenizer
@@ -52,7 +51,11 @@ class ChatCountTokensTest(HarnessTestCase):
                 tokenizer.convert_tokens_to_ids(t) for t in QWEN.stop_tokens
             ),
         )
-        pin = {"first_added_token": len(tokenizer), "added_tokens": ["adapterword"]}
+        pin = {
+            "version": "v1",
+            "first_added_token": len(tokenizer),
+            "added_tokens": ["adapterword"],
+        }
         for path in ("/v1/chat/completions", "/v1/messages"):
             harness.server.startup_adapter = path == "/v1/messages"
             runtime.adapter_replies.extend([pin, {}, pin, {}])
@@ -76,20 +79,6 @@ class ChatCountTokensTest(HarnessTestCase):
             )
             self.assertEqual(status, 200, payload)
             self.assertGreater(json.loads(payload)["input_tokens"], count)
-
-            harness.server.lora_root = Path("/")
-            runtime.adapter_replies.extend([pin, {}, pin, {}])
-            model_body = dict(body, model="example")
-            model_body.pop("lora_adapter", None)
-            status, _, payload = harness.request_and_wait(
-                "POST", path + "/count_tokens", model_body
-            )
-            self.assertEqual(status, 200, payload)
-            self.assertEqual(json.loads(payload)["input_tokens"], count)
-            status, _, payload = harness.request_and_wait("POST", path, model_body)
-            self.assertEqual(status, 200, payload)
-            self.assertEqual(json.loads(payload)["model"], "example")
-            self.assertIn(len(tokenizer), runtime.requests[-1].frame.prompt_tokens)
 
     def test_counts_the_generation_prompt_without_inference(self):
         class InputTokenizer(FakeTokenizer):

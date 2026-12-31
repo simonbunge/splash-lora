@@ -1,7 +1,4 @@
-// Finish the plain projection in FP32 before rounding its output. Each
-// simdgroup covers one tile of one segment. Segments without an update
-// still take the same epilogue. The last tile may be partial in either
-// dimension. Only t is padded to whole tiles of rows.
+// Adds the LoRA update to the plain projection in FP32 before rounding; each simdgroup covers one tile of a segment.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Lora.h"
 #include "metal/abi/MoE.h"

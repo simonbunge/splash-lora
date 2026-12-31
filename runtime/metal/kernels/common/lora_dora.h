@@ -46,7 +46,7 @@ kernel void lora_dora_ratios(device uchar *base0 [[buffer(0)]], device uchar *ba
     // Rotate the correction in FP32, using the projection's physical signs.
     threadgroup float delta[GGUF_ROTATION_BLOCK];
     threadgroup half2 table[kQuantPairTableEntries];
-    quant_format_switch(p.format, [&](auto format) {
+    head_quant_format::run(p.format, [&](auto format) {
       using F = decltype(format);
       quant_pair_table<F, half2>(table, lane, 128);
       const uint groups = p.inputs / 32, units = groups / F::MetaGroups;
@@ -103,7 +103,7 @@ kernel void lora_dora_ratios(device uchar *base0 [[buffer(0)]], device uchar *ba
     });
   } else {
     threadgroup half2 table[kQuantPairTableEntries];
-    quant_format_switch(p.format, [&](auto format) {
+    head_quant_format::run(p.format, [&](auto format) {
       using F = decltype(format);
       quant_pair_table<F, half2>(table, lane, 128);
       const uint groups = p.inputs / 32, units = groups / F::MetaGroups;

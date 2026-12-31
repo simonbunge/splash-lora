@@ -349,6 +349,7 @@ void checkPlan(MetalBackend &backend, const Linear &linear, const LinearPlan &pl
 }
 
 // Apple7/8's register tile reads an fp32 table (LinearConfig::fp32Table); main sets it from the device.
+// Whether the register and prefill tiles are Apple7/8's MMA ones; main sets it.
 bool fp32RegisterTable = false;
 
 LinearConfig config(LinearTile tile, uint32_t splits) {
@@ -356,6 +357,7 @@ LinearConfig config(LinearTile tile, uint32_t splits) {
   c.tile = tile;
   c.splits = splits;
   c.fp32Table = fp32RegisterTable && tile == LinearTile::GgufRegister;
+  c.mmaPrefill = fp32RegisterTable && tile == LinearTile::GgufPrefill;
   return c;
 }
 
@@ -1466,6 +1468,14 @@ void adapter(MetalBackend &backend) {
     shard.pop_back();
     refused(shard, "has no B: layer 1 mlp.gate_proj", "a module without its B was accepted");
   }
+  {
+    test::SyntheticTensor head = good.front();
+    head.name = "lm_head.lora_A.weight";
+    refused({head}, "has no B: lm_head", "the head without its B was accepted");
+    test::SyntheticTensor alias = head;
+    alias.name = "base_model.model.lm_head.lora_A.weight";
+    refused({head, alias}, "duplicate A tensor for lm_head", "two names for the head's A were accepted");
+  }
   refused(tensors({module("1.self_attn.q_proj", "F32", 128, 256, rank)}, rank),
           "updates a projection the target does not have: layer 1 self_attn.q_proj",
           "an attention module of a layer without an attention was accepted");
@@ -1669,16 +1679,17 @@ void savedEmbeddingRows(MetalBackend &backend) {
   section("saved embedding owner rows");
 }
 
-// Muse's uniform Q4_K stores an fp32 scale/offset pair, not a regular
+// Muse's uniform Q4_K stores an fp16 scale/offset pair, not a regular
 // Q4_K header. An all-ones row of width 256 has norm 16.
 void uniformDoraNorm(MetalBackend &backend) {
   constexpr uint32_t n = 64, k = 256;
   const std::vector<uint8_t> codes(n * k / 2, 0x11);
-  std::vector<float> meta(2 * n), magnitudes(n, 16);
+  std::vector<_Float16> meta(2 * n);
+  const std::vector<float> magnitudes(n, 16);
   for (uint32_t i = 0; i < n; ++i) meta[2 * i] = 1;
   auto base = QuantizedSegment::planes(Q4K, n, k, upload(backend, codes.data(), codes.size()), {},
-                                        upload(backend, meta.data(), meta.size() * sizeof(float)));
-  base.uniformQ4K = true;
+                                       upload(backend, meta.data(), meta.size() * sizeof(meta[0])));
+  base.codes = QuantizedSegment::Codes::Uniform;
   auto ratios = test::sharedBuffer(backend, n * sizeof(float));
   CommandGraph graph;
   lora::addDoraRatios(graph, base, bf16Buffer(backend, std::vector<float>(k)),
