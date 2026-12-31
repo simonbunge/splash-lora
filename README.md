@@ -10,7 +10,7 @@ that response.
 | Mac | Branch | Based on |
 | --- | --- | --- |
 | M3 or newer | [`main`](https://github.com/simonbunge/splash-lora/tree/main) **(this branch)** | [Inco’s Splash 1.9.3](https://github.com/incoai/splash/releases/tag/1.9.3) |
-| M1 or M2 | [`m1`](https://github.com/simonbunge/splash-lora/tree/m1) | [paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) · 1.9.1-m1 |
+| M1 or M2 | [`m1`](https://github.com/simonbunge/splash-lora/tree/m1) | [paperniuk’s M1/M2 port](https://github.com/paperniuk/splash) · 1.9.3-m1 |
 
 This community fork adds per-request adapter selection and live replacement
 to Inco’s existing server, scheduler and Metal operators. The M1/M2 branch uses

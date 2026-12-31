@@ -1641,15 +1641,16 @@ void savedEmbeddingRows(MetalBackend &backend) {
   section("saved embedding owner rows");
 }
 
-// Muse's uniform Q4_K stores an fp32 scale/offset pair, not a regular
+// Muse's uniform Q4_K stores an fp16 scale/offset pair, not a regular
 // Q4_K header. An all-ones row of width 256 has norm 16.
 void uniformDoraNorm(MetalBackend &backend) {
   constexpr uint32_t n = 64, k = 256;
   const std::vector<uint8_t> codes(n * k / 2, 0x11);
-  std::vector<float> meta(2 * n), magnitudes(n, 16);
+  std::vector<_Float16> meta(2 * n);
+  const std::vector<float> magnitudes(n, 16);
   for (uint32_t i = 0; i < n; ++i) meta[2 * i] = 1;
   auto base = QuantizedSegment::planes(Q4K, n, k, upload(backend, codes.data(), codes.size()), {},
-                                        upload(backend, meta.data(), meta.size() * sizeof(float)));
+                                       upload(backend, meta.data(), meta.size() * sizeof(meta[0])));
   base.codes = QuantizedSegment::Codes::Uniform;
   auto ratios = test::sharedBuffer(backend, n * sizeof(float));
   CommandGraph graph;
