@@ -1,9 +1,6 @@
 name: Splash CI
 
 on:
-  push:
-    branches: [m1]
-  pull_request:
   workflow_dispatch:
 
 permissions:
