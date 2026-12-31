@@ -2,12 +2,14 @@
 
 #include "MetalBackend.hpp"
 
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -83,6 +85,15 @@ public:
     ComputeDispatch &dispatch = dispatches_.back();
     dispatch.addresses = {nextIndex(dispatch), std::move(buffers), writes};
   }
+  // A second independent address table, after the first.
+  void alsoAddresses(std::shared_ptr<const std::vector<MetalBuffer>> buffers, bool writes = false) {
+    if (dispatches_.empty()) throw std::logic_error("an address table needs a dispatch");
+    if (!buffers || buffers->empty()) throw std::invalid_argument("an address table needs a buffer");
+    ComputeDispatch &dispatch = dispatches_.back();
+    if (!dispatch.addresses.buffers || dispatch.extraAddresses.buffers)
+      throw std::logic_error("a second address table needs exactly one preceding table");
+    dispatch.extraAddresses = {dispatch.addresses.index + 1, std::move(buffers), writes};
+  }
 
   // Specializes the last dispatch's pipeline, further at each call; indices below the highest that are not named are 0.
   struct FunctionConstant {
@@ -108,6 +119,28 @@ public:
     ComputeDispatch copy = dispatches_.back();
     copy.pipelineName = std::move(pipeline.value);
     dispatches_.push_back(std::move(copy));
+  }
+
+  // Lets dispatches of the graph run beside each other. Its command then takes an encoder whose barriers cost a little
+  // more, so only a graph with much to overlap asks for it.
+  void overlap() noexcept { overlaps_ = true; }
+  // The first step that `add` adds, its first dispatch and those beside it, needs nothing of the dispatches before it,
+  // back to the last that waits.
+  template <class Add> void beside(Add &&add) {
+    const size_t first = dispatches_.size();
+    add();
+    if (overlaps_ && first && first < dispatches_.size()) dispatches_[first].beside = true;
+  }
+  // Two chains of dispatches of which neither uses what the other writes: the first step of one beside the first of
+  // the other, then both second ones, and so on. Without overlap() one chain follows the other.
+  void pair(const std::function<void()> &one, const std::function<void()> &other) {
+    const size_t first = dispatches_.size(), events = events_.size();
+    one();
+    const size_t second = dispatches_.size();
+    other();
+    if (!overlaps_) return;
+    if (events_.size() != events) throw std::logic_error("paired chains add dispatches only");
+    interleave(first, second);
   }
 
   // Signals once all earlier work has completed.
@@ -173,6 +206,34 @@ private:
     return dispatch;
   }
 
+  // Merges the chains [first, second) and [second, end) step by step. The GPU starts a dispatch's threadgroups once
+  // all of the one before it have started, so a step's largest goes first and the others fill the cores it leaves.
+  void interleave(size_t first, size_t second) {
+    std::vector<ComputeDispatch> chains(std::make_move_iterator(dispatches_.begin() + ptrdiff_t(first)),
+                                        std::make_move_iterator(dispatches_.end()));
+    dispatches_.resize(first);
+    size_t one = 0, other = second - first;
+    const size_t ends[] = {other, chains.size()};
+    std::vector<ComputeDispatch *> step;
+    const auto take = [&](size_t &at, size_t end) {
+      if (at == end) return;
+      do step.push_back(&chains[at++]);
+      while (at < end && chains[at].beside);
+    };
+    const auto threads = [](const ComputeDispatch *dispatch) {
+      const DispatchSize &groups = dispatch->threadgroups, &each = dispatch->threadsPerThreadgroup;
+      return groups.x * groups.y * groups.z * each.x * each.y * each.z;
+    };
+    while (one < ends[0] || other < ends[1]) {
+      step.clear();
+      take(one, ends[0]);
+      take(other, ends[1]);
+      std::ranges::stable_sort(step, std::ranges::greater{}, threads);
+      for (ComputeDispatch *dispatch : step)
+        dispatches_.emplace_back(std::move(*dispatch)).beside = dispatch != step.front();
+    }
+  }
+
   template <class Params>
   ComputeDispatch &push(PipelineName &&pipeline, BufferList &&buffers, const Params &params,
                         DispatchSize groups, DispatchSize threads) {
@@ -187,7 +248,8 @@ private:
     return dispatches_.back();
   }
   static uint32_t nextIndex(const ComputeDispatch &dispatch) noexcept {
-    return static_cast<uint32_t>(dispatch.buffers.size() + dispatch.bytes.size());
+    return static_cast<uint32_t>(dispatch.buffers.size() + dispatch.bytes.size() +
+                                 bool(dispatch.addresses.buffers) + bool(dispatch.extraAddresses.buffers));
   }
 
   template <class Params> const void *store(const Params &params) {
@@ -224,6 +286,7 @@ private:
   // The host step whose beside dispatches are open (hostBeside).
   std::optional<size_t> openHost_;
   bool preparesAlternates_ = false;
+  bool overlaps_ = false;
 };
 
 } // namespace splash::metal

@@ -21,8 +21,8 @@ struct RoutedLoraEntry {
 };
 static_assert(sizeof(RoutedLoraEntry) == 48, "routed LoRA entry ABI");
 
-// Addresses following the base expert chunks: two per owner (weights,
-// entries), then scratch, grouped routes, and the decode lane layout.
+// A separate address table: two per owner (weights, entries), then scratch,
+// grouped routes, and the decode lane layout.
 struct RoutedLoraParams {
   MoeGgufGateUpParams base;
   uint32_t ownerCount;

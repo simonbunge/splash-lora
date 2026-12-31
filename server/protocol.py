@@ -231,7 +231,7 @@ class RequestFlag(IntFlag):
 
 # The flag the request frame sets itself when one of its image spans holds
 # more than one frame: each span's frame count precedes the adapter name
-# (runtime/engine/Protocol.hpp kSpanFramesFlag). Bit 4 is left to RequestFlag.
+# (runtime/engine/Protocol.hpp kSpanFramesFlag). Bits 0–4 are RequestFlag.
 _SPAN_FRAMES = 1 << 5
 
 

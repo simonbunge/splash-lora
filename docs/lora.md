@@ -416,7 +416,7 @@ linear update path. A dense FFN update or saved FFN replacement disables the
 [Neural Engine split](internals.md#neural-engine-prefill) for affected work; other
 updates need not disable it.
 
-Use the server and engine from the same checkout. Wire version 22 carries the adapter name and lease. The request layout is not compatible with Splash 1.9.2.
+Use the server and engine from the same checkout. Wire version 22 carries the adapter name and lease. The request layout is not compatible with Splash 1.9.3 or earlier.
 
 ## Adapter hot-swapping
 

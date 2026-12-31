@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <functional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -245,7 +246,6 @@ template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &la
     targets.attentionInput = &mixer.inputProjection;
     targets.attentionOutput = &mixer.outputProjection;
   };
-  // A family whose layers are not Qwen's has none; inspectModelRoot refuses its adapter.
   if constexpr (requires { attention(layer.mixer); })
     attention(layer.mixer);
   else if constexpr (requires { std::get_if<QwenAttentionWeights>(&layer.mixer); })
@@ -302,6 +302,13 @@ template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &la
   return targets;
 }
 
+// inspectModelRoot refuses an adapter for a family that takes none, whose layers may hold no such projection.
+template <class Weights>
+  requires(!decltype(Weights::layout){}.loraAdapters)
+void attachLoraAdapter(metal::MetalBackend &, Weights &, const std::filesystem::path &, const LoraAdapterLayout &,
+                       bool = false) {
+  throw std::logic_error("an adapter for a family that takes none");
+}
 template <class Weights>
 void assignFinalHyper(std::span<LoraLayerTargets> layers, Weights &weights) {
   if constexpr (requires { weights.finalHyper.down; weights.finalHyper.up; }) {

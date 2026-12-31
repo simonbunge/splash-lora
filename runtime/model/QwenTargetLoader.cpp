@@ -92,7 +92,7 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
   ffn.router = readFloatSegment(file, "router");
   ffn.routerProjection = ops::Projection(ffn.router.outputSize, ffn.router.inputSize, ops::BlockWeights{{ffn.router}});
   if (!experts.store) {
-    ffn.gate.routed = readQuantizedSegment(file, "experts-gate", target.experts);
+    if (target.moeBlockShape().gated()) ffn.gate.routed = readQuantizedSegment(file, "experts-gate", target.experts);
     ffn.up.routed = readQuantizedSegment(file, "experts-up", target.experts);
     ffn.down.routed = readQuantizedSegment(file, "experts-down", target.experts);
     ffn.slotTable = experts.resident;

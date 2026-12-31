@@ -74,6 +74,11 @@ std::string_view moduleName(Module module) {
   return kModuleCount > index ? kModuleNames[index] : "lm_head";
 }
 
+std::string label(uint32_t layer, Module module) {
+  return module == Module::LmHead ? std::string("lm_head")
+                                  : "layer " + std::to_string(layer) + " " + std::string(moduleName(module));
+}
+
 // The modules Splash applies, as a refusal names them.
 std::string appliedModules() {
   std::string text = "lm_head";
@@ -212,9 +217,8 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     if (!layout.selectsModule(tensors.name, key.second == uint32_t(Module::LmHead)))
       throw WeightStoreError("LoRA factor module is not selected by target_modules: " + tensors.name);
     if (!tensors.a || !tensors.b)
-      throw WeightStoreError("LoRA adapter module has no " + std::string(tensors.a ? "B" : "A") + ": layer " +
-                             std::to_string(key.first) + " " +
-                             std::string(moduleName(static_cast<Module>(key.second))));
+      throw WeightStoreError("LoRA adapter module has no " + std::string(tensors.a ? "B" : "A") + ": " +
+                             label(key.first, static_cast<Module>(key.second)));
     if (layout.useDora && !tensors.magnitude)
       throw WeightStoreError("DoRA module is missing its magnitude: " + tensors.name);
     if (layout.loraBias && !tensors.bias)
@@ -302,11 +306,6 @@ struct UpdatePlan final {
     return paddedRank(largest);
   }
 };
-
-std::string label(uint32_t layer, Module module) {
-  return module == Module::LmHead ? std::string("lm_head")
-                                  : "layer " + std::to_string(layer) + " " + std::string(moduleName(module));
-}
 
 // The projections are in the order of their first module, which fixes the buffer's layout and so
 // the fingerprint.
